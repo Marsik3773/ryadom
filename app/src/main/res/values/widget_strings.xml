@@ -1,0 +1,8 @@
+<resources>
+    <string name="widget_today">Рядом · Сегодня</string>
+    <string name="widget_next">Рядом · Ближайший будильник</string>
+    <string name="widget_checklist">Рядом · Список из папки</string>
+    <string name="widget_quick">Рядом · Быстрая заметка</string>
+    <string name="widget_photo">Рядом · Фото группы</string>
+    <string name="widget_group">Рядом · Будильники группы</string>
+</resources>

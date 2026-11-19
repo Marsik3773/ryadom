@@ -1,0 +1,14 @@
+/.gradle/
+/work/
+/build/
+/app/build/
+/local.properties
+/firebase-debug.log
+/firestore-debug.log
+/ui-debug.log
+*.apk
+*.aab
+*.keystore
+*.jks
+*service-account*.json
+.env

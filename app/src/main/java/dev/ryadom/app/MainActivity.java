@@ -1,0 +1,2276 @@
+package dev.ryadom.app;
+
+import android.Manifest;
+import android.app.Activity;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.media.RingtoneManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.text.InputFilter;
+import android.view.ContextThemeWrapper;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowInsets;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ImageView;
+import android.widget.PopupWindow;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+import com.google.firebase.auth.FirebaseAuth;
+import com.google.firebase.firestore.DocumentReference;
+import com.google.firebase.firestore.DocumentSnapshot;
+import com.google.firebase.firestore.FieldPath;
+import com.google.firebase.firestore.FieldValue;
+import com.google.firebase.firestore.FirebaseFirestore;
+import com.google.firebase.firestore.ListenerRegistration;
+import com.google.firebase.firestore.MetadataChanges;
+import com.google.firebase.firestore.Query;
+import com.google.firebase.firestore.Source;
+import java.security.SecureRandom;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.LinkedHashSet;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.Set;
+import java.util.function.IntConsumer;
+import java.util.function.LongConsumer;
+
+public final class MainActivity extends Activity {
+    private static final Locale RU = new Locale("ru", "RU");
+    private static final String[] SECTIONS = {"today", "alarms", "notes", "settings"};
+    private static final String[] LABELS = {"Сегодня", "Будильники", "Заметки", "Настройки"};
+    private static final int[] ICONS = {R.drawable.ic_today, R.drawable.ic_alarm,
+            R.drawable.ic_notes, R.drawable.ic_settings};
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final List<ListenerRegistration> subscriptions = new ArrayList<>();
+    private final List<DocumentSnapshot> notes = new ArrayList<>();
+    private final List<Schedule> alarms = new ArrayList<>();
+    private final Map<String, DocumentSnapshot> statuses = new HashMap<>();
+    private final Map<String, DocumentSnapshot> legacyStatuses = new HashMap<>();
+    private final Runnable synchronize = () -> RoomSync.enqueue(this);
+    private final Runnable refreshClock = new Runnable() {
+        @Override public void run() {
+            if (visible) {
+                render(false);
+                handler.postDelayed(this, 30_000);
+            }
+        }
+    };
+    private final SharedPreferences.OnSharedPreferenceChangeListener localChanges = (store, key) -> {
+        if ("installed_schedules".equals(key) || (key!=null && key.startsWith("dismissed_alarm_"))) render(false);
+    };
+    private FirebaseFirestore database;
+    private SharedPreferences preferences;
+    private DocumentSnapshot room;
+    private String roomId, uid, issue;
+    private Intent widgetRequest;
+    private boolean widgetPickPhoto;
+    private boolean widgetNotesLoaded, widgetFoldersLoaded;
+    private String screen = "today";
+    private boolean archive, visible, busy, schedulesLoaded;
+    private int alarmFilter = 0;
+    private final Set<String> selectedAlarms = new LinkedHashSet<>();
+    private final Set<String> selectedNotes = new LinkedHashSet<>();
+    private FrameLayout stage;
+    private final Map<String, DocumentSnapshot> profiles = new HashMap<>(), folders = new java.util.TreeMap<>();
+    private String folderFilter = "*", personFilter = "", noteQuery = "";
+    private int alarmVisibility;
+    private EditText noteSearch;
+    private final Map<String, Boolean> pendingAlarmStates = new HashMap<>();
+    private View choiceAnchor;
+    private Design design;
+    private LinearLayout root, header, content, navigation;
+    private ScrollView scroll;
+
+    @Override public void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        preferences = AlarmReceiver.preferences(this);
+        preferences.registerOnSharedPreferenceChangeListener(localChanges);
+        roomId = preferences.getString("room", "");
+        database = FirebaseFirestore.getInstance();
+        chooseScreen(saved == null ? getIntent().getStringExtra("screen") : saved.getString("screen"));
+        archive = saved != null && saved.getBoolean("archive");
+        build();
+        widgetRequest=saved==null&&getIntent().hasExtra("widget_action")?getIntent():null;
+        render(true);
+        if(preferences.getString("nickname","").isEmpty())handler.post(()->editProfile(true));
+    }
+
+    @Override public void onSaveInstanceState(Bundle state) {
+        state.putString("screen", screen);
+        state.putBoolean("archive", archive);
+        super.onSaveInstanceState(state);
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        widgetRequest=intent.hasExtra("widget_action")?intent:null;
+        if (intent.getStringExtra("screen") != null) {
+            chooseScreen(intent.getStringExtra("screen"));
+            render(true);
+        }
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        visible = true;
+        if (uid == null) connect();
+        else subscribe();
+        handler.postDelayed(refreshClock, 30_000);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if(AlarmSound.ringing())startActivity(new Intent(this,RingingActivity.class));
+        if (!roomId.isEmpty()) LocalAlarms.settingsChanged(this);
+        if(!preferences.getString("nickname","").isEmpty())offerAlarmPermissions();
+        BackgroundSync.start(this);
+        if(preferences.getBoolean("awaitAlarmPermission",false)&&AlarmReceiver.canSchedule(this)){
+            preferences.edit().remove("awaitAlarmPermission").apply();
+            requestNotifications();
+        }
+        render(false);
+    }
+
+    @Override protected void onStop() {
+        visible = false;
+        handler.removeCallbacks(refreshClock);
+        unsubscribe();
+        super.onStop();
+    }
+
+    @Override protected void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
+        preferences.unregisterOnSharedPreferenceChangeListener(localChanges);
+        super.onDestroy();
+    }
+
+    private void chooseScreen(String name) {
+        if (name == null) return;
+        for (String candidate : SECTIONS) if (candidate.equals(name)) screen = name;
+    }
+
+    private void build() {
+        root = column();root.setFocusableInTouchMode(true);
+        header = column();
+        navigation = new LinearLayout(this);
+        scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        content = column();
+        scroll.addView(content);
+        root.addView(header);
+        stage = new FrameLayout(this); stage.addView(scroll); root.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
+        root.addView(navigation);
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets safe = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                root.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+            }
+            return insets;
+        });
+        setContentView(root);
+    }
+
+    private void connect() {
+        FirebaseAuth auth = FirebaseAuth.getInstance();
+        if (auth.getCurrentUser() != null) {
+            uid = auth.getCurrentUser().getUid();
+            subscribe();
+            return;
+        }
+        if (busy) return;
+        busy = true;
+        issue = null;
+        render(false);
+        auth.signInAnonymously().addOnSuccessListener(result -> {
+            if (isDestroyed()) return;
+            uid = result.getUser().getUid();
+            busy = false;
+            if (visible) subscribe();
+        }).addOnFailureListener(error -> fail("Не удалось подключиться к Firebase. Проверьте интернет."));
+    }
+
+    private DocumentReference roomRef() { return database.collection("rooms").document(roomId); }
+
+    private void unsubscribe() {
+        for (ListenerRegistration listener : subscriptions) listener.remove();
+        subscriptions.clear();
+    }
+
+    private void subscribe() {
+        unsubscribe();
+        if (!roomId.isEmpty()) {
+            DocumentReference reference = roomRef();
+            subscriptions.add(reference.addSnapshotListener(MetadataChanges.INCLUDE, (snapshot, error) -> {
+                if(error!=null&&error.getCode()==com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED){
+                    clearRoom();tell("Доступ к группе прекращён");return;
+                }
+                if (error != null) {
+                    issue = "Не удалось открыть пространство.";
+                } else if (snapshot != null && snapshot.exists()) {
+                    issue = null;
+                    room = snapshot;
+                    queueSync(snapshot.getMetadata());
+                }
+                render(false);
+            }));
+            subscriptions.add(reference.collection("schedules").addSnapshotListener(MetadataChanges.INCLUDE, (snapshot, error) -> {
+                if (snapshot == null) return;
+                alarms.clear();
+                for (DocumentSnapshot document : snapshot) alarms.add(Schedule.from(document));
+                Set<String> present = new LinkedHashSet<>();
+                for (Schedule alarm : alarms) present.add(alarm.id());
+                if (room != null && Schedule.legacy(room) != null) present.add(Schedule.LEGACY);
+                selectedAlarms.retainAll(present);
+                schedulesLoaded = true;
+                queueSync(snapshot.getMetadata());
+                render(false);
+            }));
+            subscriptions.add(reference.collection("notes").orderBy("updated", Query.Direction.DESCENDING)
+                    .addSnapshotListener(MetadataChanges.INCLUDE, (snapshot, error) -> {
+                        if (snapshot == null) return;
+                        widgetNotesLoaded=!snapshot.getMetadata().isFromCache();
+                        notes.clear();
+                        notes.addAll(snapshot.getDocuments());
+                        Set<String> present = new LinkedHashSet<>();
+                        for (DocumentSnapshot note : notes) present.add(note.getId());
+                        selectedNotes.retainAll(present);
+                        queueSync(snapshot.getMetadata());
+                        render(false);
+                    }));
+            listenStates(reference,"profiles",profiles); listenStates(reference,"folders",folders);
+            listenStates(reference, "scheduleStates", statuses);
+            listenStates(reference, "alarms", legacyStatuses);
+            RoomSync.periodic(this);
+        }
+        render(false);
+    }
+
+    private void listenStates(DocumentReference roomReference, String collection, Map<String, DocumentSnapshot> target) {
+        subscriptions.add(roomReference.collection(collection).addSnapshotListener(MetadataChanges.INCLUDE, (snapshot, error) -> {
+            if (snapshot == null) return;
+            if(target==folders)widgetFoldersLoaded=!snapshot.getMetadata().isFromCache();
+            target.clear();
+            for (DocumentSnapshot item : snapshot) if (!item.getMetadata().hasPendingWrites()) target.put(item.getId(), item);
+            render(false);
+        }));
+    }
+
+    private void queueSync(com.google.firebase.firestore.SnapshotMetadata metadata) {
+        if (metadata.isFromCache() || metadata.hasPendingWrites()) return;
+        handler.removeCallbacks(synchronize);
+        handler.postDelayed(synchronize, 300);
+    }
+
+    private void createRoom() {
+        if (busy) return;
+        byte[] random = new byte[24];
+        new SecureRandom().nextBytes(random);
+        String code = android.util.Base64.encodeToString(random, android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP);
+        Map<String, Object> fields = new HashMap<>();
+        fields.put("members", Collections.singletonList(uid));
+        fields.put("alarmAt", 0L);
+        fields.put("alarmVersion", "");
+        busy = true;
+        render(false);
+        database.collection("rooms").document(code).set(fields).addOnSuccessListener(value -> openRoom(code))
+                .addOnFailureListener(error -> fail("Не удалось создать пространство."));
+    }
+
+    private void joinRoom() {
+        EditText code = input("Код приглашения", 100, 1);
+        customPrompt("Присоединиться",code,"Войти",dialog->{
+            String value = code.getText().toString().trim();
+            if (!value.matches("[A-Za-z0-9_-]{32}")) {
+                code.setError("Проверьте код приглашения.");
+                return;
+            }
+            dialog.dismiss();
+            busy = true;
+            render(false);
+            DocumentReference reference = database.collection("rooms").document(value);
+            reference.update("members", FieldValue.arrayUnion(uid)).addOnSuccessListener(result -> openRoom(value))
+                    .addOnFailureListener(error -> reference.get(Source.SERVER)
+                            .addOnSuccessListener(snapshot -> {
+                                if (snapshot.exists()) openRoom(value);
+                                else fail("Приглашение больше не действует.");
+                            })
+                            .addOnFailureListener(failure -> fail("Код недействителен или в группе уже десять участников.")));
+        });
+    }
+
+    private void openRoom(String code) {
+        if (isDestroyed()) return;
+        busy = false;
+        issue = null;
+        roomId = code;
+        widgetNotesLoaded=false;widgetFoldersLoaded=false;
+        selectedAlarms.clear();
+        selectedNotes.clear();
+        preferences.edit().putString("room", code).apply();
+        publishProfile();
+        if(visible) BackgroundSync.start(this);
+        if (visible) subscribe();
+    }
+
+    private void clearRoom(){
+        unsubscribe();roomId="";room=null;profiles.clear();folders.clear();newFolderNames.clear();alarms.clear();notes.clear();
+        statuses.clear();selectedAlarms.clear();selectedNotes.clear();
+        personFilter="";folderFilter="*";archive=false;alarmFilter=0;screen="today";issue=null;
+        preferences.edit().remove("room").remove("widget_note").apply();
+        BackgroundSync.start(this);
+        LocalAlarms.replace(this,Collections.emptyList());
+        TodayWidget.updateAll(this);
+        stopService(new Intent(this,AlarmSound.class));
+        render(true);
+    }
+
+    private void showMembers(){
+        List<String> ids=members();
+        if(ids.isEmpty())return;
+        boolean owner=uid.equals(ids.get(0));
+        LinearLayout list=column();
+        for(String id:ids){
+            LinearLayout item=row();
+            var image=photoBitmap(profilePhoto(id));
+            if(image!=null)item.addView(avatarView(image,profileName(id),null),new LinearLayout.LayoutParams(dp(32),dp(32)));
+            String suffix=id.equals(ids.get(0))?" · Владелец":"";
+            item.addView(text(profileName(id)+(id.equals(uid)?" (вы)":"")+suffix,15,design.text,false),
+                new LinearLayout.LayoutParams(0,-2,1));
+            if(owner&&!id.equals(uid))item.addView(smallButton("Исключить",false,()->{
+                customPrompt("Исключить участника?",text(profileName(id),16,design.text,false),"Исключить",window->{
+                    roomRef().update("members",FieldValue.arrayRemove(id),"removed",FieldValue.arrayUnion(id))
+                        .addOnSuccessListener(x->{window.dismiss();}).addOnFailureListener(e->tell("Не удалось исключить участника"));
+                });
+            }));
+            list.addView(item,new LinearLayout.LayoutParams(-1,dp(50)));
+        }
+        ScrollView scroller=new ScrollView(this);scroller.addView(list);
+        scroller.setLayoutParams(new LinearLayout.LayoutParams(-1,dp(Math.min(350,ids.size()*50))));
+        customPrompt("Участники группы",scroller,"Готово",android.app.Dialog::dismiss);
+    }
+
+    private void leaveGroup(){
+        customPrompt("Выйти из группы?",text("Будильники группы будут сняты с этого телефона.",15,design.text,false),"Выйти",window->{
+            roomRef().update("members",FieldValue.arrayRemove(uid))
+                .addOnSuccessListener(x->{window.dismiss();if(!roomId.isEmpty())clearRoom();})
+                .addOnFailureListener(e->tell("Не удалось выйти из группы"));
+        });
+    }
+
+    private void shareCode() {
+        Intent intent = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, roomId);
+        startActivity(Intent.createChooser(intent, "Отправить код приглашения"));
+    }
+
+    private List<String> members() {
+        List<String> result=new ArrayList<>();
+        if(room!=null && room.get("members") instanceof List<?> list)
+            for(Object id:list) if(id instanceof String value) result.add(value);
+        return result;
+    }
+    private String profileName(String id){
+        DocumentSnapshot doc=profiles.get(id);
+        if(doc!=null)return Schedule.text(doc,"name");
+        int index=members().indexOf(id);
+        return index<0?"Участник":"Участник "+(index+1);
+    }
+    private String profileAvatar(String id){return profiles.containsKey(id)?Schedule.text(profiles.get(id),"avatar"):"●";}
+    private String resolved(Schedule a){
+        if(!"other".equals(a.target()))return a.target();
+        for(String id:members())if(!id.equals(a.author()))return id;
+        return "other";
+    }
+    private java.util.function.Consumer<String> photoReceiver;
+
+    private android.graphics.Bitmap photoBitmap(String value){
+        try{
+            byte[] bytes=android.util.Base64.decode(value,android.util.Base64.DEFAULT);
+            return android.graphics.BitmapFactory.decodeByteArray(bytes,0,bytes.length);
+        }catch(IllegalArgumentException error){return null;}
+    }
+
+    private ImageView avatarView(android.graphics.Bitmap image,String description,Runnable click){
+        var photo=new ImageView(this);photo.setImageBitmap(image);photo.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        photo.setBackground(shape(design.surface,30,0));photo.setClipToOutline(true);photo.setContentDescription(description);
+        if(click!=null)photo.setOnClickListener(view->click.run());
+        return photo;
+    }
+
+    private String profilePhoto(String id){
+        return profiles.containsKey(id)?Schedule.text(profiles.get(id),"photo"):"";
+    }
+
+    private void profileEditor(){editProfile(false);}
+    private void editProfile(boolean required){
+        EditText name=input("Ваше имя",40,1);name.setText(preferences.getString("nickname",""));
+        String[] photo={preferences.getString("profilePhoto",profilePhoto(uid))};
+        ImageView preview=new ImageView(this); preview.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        preview.setImageBitmap(photoBitmap(photo[0]));
+        LinearLayout body=column();
+        body.addView(preview,new LinearLayout.LayoutParams(dp(80),dp(80)));
+        body.addView(name);
+        body.addView(smallButton("Выбрать фотографию",false,()->{
+            photoReceiver=value->{photo[0]=value;preview.setImageBitmap(photoBitmap(value));};
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*")
+                    .addCategory(Intent.CATEGORY_OPENABLE),5);
+        }));
+        customPrompt("Мой профиль",body,"Сохранить",editor->{
+            String value=name.getText().toString().trim();
+            if(value.isEmpty()){name.setError("Введите имя");return;}
+            preferences.edit().putString("nickname",value).putString("profilePhoto",photo[0]).apply();
+            publishProfile();
+            editor.dismiss();render(false);
+            if(required)offerAlarmPermissions();
+        },required);
+    }
+
+    private void publishProfile(){
+        if(uid==null||roomId.isEmpty())return;
+        String name=preferences.getString("nickname","");
+        if(name.isEmpty())return;
+        Map<String,Object> profile=new HashMap<>();
+        profile.put("name",name);profile.put("avatar","●");
+        profile.put("photo",preferences.getString("profilePhoto",""));
+        roomRef().collection("profiles").document(uid).set(profile)
+            .addOnFailureListener(e->tell("Не удалось синхронизировать профиль"));
+    }
+    private String encodePhoto(Uri uri) throws java.io.IOException{
+        var resolver=getContentResolver();
+        var opts=new android.graphics.BitmapFactory.Options();opts.inJustDecodeBounds=true;
+        try(var in=resolver.openInputStream(uri)){android.graphics.BitmapFactory.decodeStream(in,null,opts);}
+        if(opts.outWidth<=0||opts.outHeight<=0)throw new java.io.IOException();
+        opts.inJustDecodeBounds=false;opts.inSampleSize=1;
+        while(Math.max(opts.outHeight,opts.outWidth)/opts.inSampleSize>512)opts.inSampleSize*=2;
+        android.graphics.Bitmap original;
+        try(var in=resolver.openInputStream(uri)){original=android.graphics.BitmapFactory.decodeStream(in,null,opts);}
+        if(original==null)throw new java.io.IOException();
+        int edge=Math.min(original.getWidth(),original.getHeight());
+        var square=android.graphics.Bitmap.createBitmap(original,(original.getWidth()-edge)/2,(original.getHeight()-edge)/2,edge,edge);
+        var scaled=android.graphics.Bitmap.createScaledBitmap(square,160,160,true);
+        var output=new java.io.ByteArrayOutputStream();
+        scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG,82,output);
+        return android.util.Base64.encodeToString(output.toByteArray(),android.util.Base64.NO_WRAP);
+    }
+
+    private void customPrompt(String title,View body,String action,java.util.function.Consumer<android.app.Dialog> onAction){
+        customPrompt(title,body,action,onAction,false);
+    }
+    private void customPrompt(String title, View body, String action, java.util.function.Consumer<android.app.Dialog> onAction,boolean required){
+        android.app.Dialog window=new android.app.Dialog(this);
+        LinearLayout panel=column();panel.setPadding(dp(20),dp(16),dp(20),dp(18));
+        panel.setBackground(shape(design.surface,24,design.line));
+        LinearLayout top=row();top.addView(text(title,21,design.text,true),new LinearLayout.LayoutParams(0,-2,1));
+        window.setCancelable(!required);
+        if(!required)top.addView(iconButton(R.drawable.ic_close,"Закрыть",window::dismiss),new LinearLayout.LayoutParams(dp(44),dp(44)));
+        panel.addView(top);panel.addView(body);
+        button(panel,action,true,()->onAction.accept(window));
+        window.setContentView(panel);
+        window.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+        window.show();window.getWindow().setLayout(Math.min(getResources().getDisplayMetrics().widthPixels-dp(32),dp(450)),-2);
+    }
+    private void pickMember(View anchor){
+        List<String> labels=new ArrayList<>();List<Runnable> actions=new ArrayList<>();
+        for(String id:members())if(!id.equals(uid)){labels.add(profileAvatar(id)+"  "+profileName(id));actions.add(()->{
+            personFilter=id;alarmFilter=2;selectedAlarms.clear();render(true);});}
+        showPopup(anchor,labels,actions);
+    }
+    private boolean inFolder(DocumentSnapshot note){String id=Schedule.text(note,"folder");
+        return archive || "*".equals(folderFilter) || folderFilter.equals(folders.containsKey(id)?id:"");}
+    private String folderName(String id){
+        if(id.isEmpty())return "Без папки";
+        return folders.containsKey(id)?Schedule.text(folders.get(id),"name"):newFolderNames.getOrDefault(id,"Без папки");
+    }
+    private final Map<String,String> newFolderNames=new HashMap<>();
+    private void folderPicker(View anchor,java.util.function.Consumer<String> select){
+        List<String> labels=new ArrayList<>();List<Runnable> actions=new ArrayList<>();
+        labels.add("＋ Создать папку");actions.add(()->editFolder("",select));
+        labels.add("Без папки");actions.add(()->select.accept(""));
+        for(String id:folders.keySet()){labels.add(folderName(id));actions.add(()->select.accept(id));}
+        showPopup(anchor,labels,actions);
+    }
+    private void folderBar(){
+        var scroller=new android.widget.HorizontalScrollView(this);
+        scroller.setHorizontalScrollBarEnabled(false);scroller.setClipToPadding(false);
+        LinearLayout bar=row();bar.setPadding(0,dp(6),0,dp(8));scroller.addView(bar);
+        LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,dp(68));
+        space.topMargin=dp(4);space.bottomMargin=dp(12);
+        content.addView(scroller,space);
+        bar.addView(folderChip("Все",!archive&&"*".equals(folderFilter),()->openFolder("*",false)));
+        bar.addView(folderChip("Без папки",!archive&&folderFilter.isEmpty(),()->openFolder("",false)));
+        for(String id:folders.keySet()){
+            TextView chip=folderChip(folderName(id),!archive&&id.equals(folderFilter),()->openFolder(id,false));
+            chip.setOnLongClickListener(v->{
+                showPopup(chip,java.util.Arrays.asList("Переименовать","Удалить"),java.util.Arrays.asList(
+                    ()->editFolder(id),()->{
+                        if(folderFilter.equals(id))folderFilter="";
+                        roomRef().collection("folders").document(id).delete()
+                            .addOnFailureListener(e->tell("Не удалось удалить папку"));
+                    }));return true;
+            });
+            chip.setOnDragListener((v,event)->{
+                if(!(event.getLocalState() instanceof DocumentSnapshot note))return false;
+                if(event.getAction()==android.view.DragEvent.ACTION_DROP)updateNote(note,"folder",id);
+                return true;
+            });
+            bar.addView(chip);
+        }
+        bar.addView(folderChip("Архив",archive,()->openFolder("",true)));
+        bar.post(()->{for(int i=0;i<bar.getChildCount();i++){View chip=bar.getChildAt(i);
+            if(chip.isSelected())scroller.scrollTo(Math.max(0,chip.getLeft()-dp(10)),0);}});
+    }
+
+    private TextView folderChip(String label,boolean active,Runnable onClick){
+        TextView chip=smallButton(label,active,onClick);chip.setSelected(active);
+        chip.setSingleLine(true);chip.setMaxWidth(dp(170));chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        chip.setBackground(ripple(active?design.accent:design.background,26));return chip;
+    }
+
+    private void openFolder(String id,boolean archived){
+        folderFilter=id;archive=archived;selectedNotes.clear();render(true);
+    }
+
+    private void editFolder(String id){editFolder(id,value->{});}
+
+    private void editFolder(String id,java.util.function.Consumer<String> onSaved){
+        EditText name=input("Название папки",40,1);
+        if(!id.isEmpty())name.setText(folderName(id));
+        customPrompt(id.isEmpty()?"Новая папка":"Переименовать папку",name,id.isEmpty()?"Создать":"Сохранить",window->{
+            String value=name.getText().toString().trim();
+            if(value.isEmpty()){name.setError("Введите название");return;}
+            var collection=roomRef().collection("folders");
+            var ref=id.isEmpty()?collection.document():collection.document(id);
+            ref.set(Collections.singletonMap("name",value)).addOnSuccessListener(x->{
+                newFolderNames.put(ref.getId(),value);window.dismiss();onSaved.accept(ref.getId());
+            })
+                .addOnFailureListener(e->tell("Не удалось сохранить папку"));
+        });
+    }
+    private void swipe(LinearLayout parent,View card,boolean alarm,Runnable action){
+        int pos=parent.indexOfChild(card);android.view.ViewGroup.LayoutParams lp=card.getLayoutParams();parent.removeView(card);
+        FrameLayout frame=new FrameLayout(this){
+            float x,y,start;boolean dragging;
+            @Override public boolean onInterceptTouchEvent(android.view.MotionEvent e){
+                if(e.getActionMasked()==0){x=e.getX();y=e.getY();start=card.getTranslationX();dragging=false;}
+                if(e.getActionMasked()==2 && Math.abs(e.getX()-x)>dp(12) && Math.abs(e.getX()-x)>Math.abs(e.getY()-y)*1.5){
+                    card.animate().cancel();dragging=true;getParent().requestDisallowInterceptTouchEvent(true);return true;}return false;}
+            @Override public boolean onTouchEvent(android.view.MotionEvent e){
+                if(!dragging)return super.onTouchEvent(e);
+                float half=alarm?dp(66):getWidth();
+                if(e.getActionMasked()==2)card.setTranslationX(Math.max(-half,Math.min(0,start+e.getX()-x)));
+                if(e.getActionMasked()==1||e.getActionMasked()==3){
+                    boolean commit=e.getActionMasked()==1&&card.getTranslationX()< -dp(alarm?28:72);
+                    var animation=card.animate().translationX(commit?-half:0).setDuration(160);
+                    if(commit&&!alarm)animation.withEndAction(action);
+                    animation.start();dragging=false;
+                }
+                return true;}
+        };
+        parent.addView(frame,pos,lp);
+        View actionButton=iconButton(alarm?R.drawable.ic_delete:R.drawable.ic_archive,alarm?"Удалить":"В архив",action);
+        FrameLayout.LayoutParams act=new FrameLayout.LayoutParams(dp(50),dp(50),Gravity.END|Gravity.CENTER_VERTICAL);act.rightMargin=dp(12);if(alarm)frame.addView(actionButton,act);
+        frame.addView(card,new FrameLayout.LayoutParams(-1,-2));
+    }
+    private String partner() {
+        if (room == null || !(room.get("members") instanceof List<?> members)) return "";
+        for (Object member : members) if (!uid.equals(member)) return member.toString();
+        return "";
+    }
+
+    private void render(boolean top) {
+        if (root == null || isDestroyed()) return;
+        boolean restoreSearch = noteSearch!=null && noteSearch.hasFocus() && screen.equals("notes") && !top && selectedNotes.isEmpty();
+        noteSearch=null;
+        int offset = scroll.getScrollY();
+        design = new Design(this, preferences);
+        root.setBackgroundColor(design.background);
+        getWindow().setStatusBarColor(design.background);
+        getWindow().setNavigationBarColor(design.surface);
+        getWindow().getDecorView().setSystemUiVisibility(design.dark ? 0
+                : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        while (stage.getChildCount() > 1) stage.removeViewAt(1);
+        header.removeAllViews();
+        content.removeAllViews();
+        navigation.removeAllViews();
+        content.setPadding(dp(17), dp(11), dp(17), dp(20));
+        renderHeader();
+        if (issue != null) addText(content, issue, 14, design.muted, false);
+        if(screen.equals("settings")&&uid==null){renderSettings();}
+        else if (uid == null) {
+            if (busy) addText(content, "Подключение…", 16, design.muted, false);
+            else button(content, "Подключиться", true, this::connect);
+        } else if (roomId.isEmpty() && !screen.equals("settings")) {
+            LinearLayout panel = card(content);
+            addText(panel, "Общее пространство", 22, design.text, true);
+            addText(panel, "Создайте пространство для группы или введите код приглашения.", 15, design.muted, false);
+            if (busy) addText(panel, "Подключение…", 15, design.muted, false);
+            else {
+                button(panel, "Создать пространство", true, this::createRoom);
+                button(panel, "Ввести код", false, this::joinRoom);
+            }
+        } else if (room == null && !screen.equals("settings")) {
+            addText(content, "Загрузка пространства…", 16, design.muted, false);
+            button(content, "Обновить", false, this::subscribe);
+        } else {
+            switch (screen) {
+                case "alarms" -> renderAlarms();
+                case "notes" -> renderNotes();
+                case "settings" -> renderSettings();
+                default -> renderToday();
+            }
+        }
+        if(restoreSearch&&noteSearch!=null){noteSearch.requestFocus();noteSearch.setSelection(noteSearch.length());}
+        renderNavigation();
+        if(top){content.setAlpha(.75f);content.animate().alpha(1f).setDuration(160).start();}
+        scroll.post(() -> scroll.scrollTo(0, top ? 0 : offset));
+        if(widgetRequest!=null && room!=null)handler.post(this::openFromWidget);
+    }
+
+    private void openFromWidget(){
+        Intent request=widgetRequest;
+        if(request==null||room==null||preferences.getString("nickname","").isEmpty())return;
+        String action=request.getStringExtra("widget_action"),target=request.getStringExtra("widget_target");
+        if(action==null||target==null||!roomId.equals(request.getStringExtra("widget_room"))){
+            widgetRequest=null;return;
+        }
+        if("photo".equals(action)){
+            for(DocumentSnapshot note:notes)if(target.equals(note.getId())){
+                widgetRequest=null;
+                String photo=Schedule.text(note,"image");
+                if(photo.isEmpty())tell("В заметке больше нет фото");else openNotePhoto(photo);
+                return;
+            }
+            if(widgetNotesLoaded){widgetRequest=null;tell("Заметка с фото недоступна");}
+            return;
+        }
+        if(!target.isEmpty()&&!folders.containsKey(target)){
+            if(!widgetFoldersLoaded)return;
+            if(!"new".equals(action)){widgetRequest=null;tell("Папка больше недоступна");return;}
+            target="";
+        }
+        widgetRequest=null;
+        screen="notes";openFolder(target,false);
+        if("new".equals(action)){
+            widgetPickPhoto=request.getBooleanExtra("widget_photo",false);
+            editNote(null,false,null);
+        }
+    }
+
+    private void renderHeader() {
+        LinearLayout row = row();
+        row.setPadding(dp(17), dp(9), dp(17), dp(10));
+        TextView brand = text("Рядом", 23, design.text, true);
+        brand.setTypeface(design.title);
+        LinearLayout identity = column();
+        identity.addView(brand);
+
+        ImageView logo=new ImageView(this);logo.setImageResource(R.drawable.ic_brand);logo.setImageTintList(ColorStateList.valueOf(design.text));
+        row.addView(logo,new LinearLayout.LayoutParams(dp(39),dp(23)));
+        row.addView(identity, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView avatar = smallButton(profileAvatar(uid), false, this::profileEditor);
+        avatar.setTextSize(21); avatar.setContentDescription("Мой профиль");
+        avatar.setBackground(ripple(design.soft, 28));
+        var image=photoBitmap(preferences.getString("profilePhoto",profilePhoto(uid)));
+        if(image==null)row.addView(avatar,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        else row.addView(avatarView(image, "Мой профиль",this::profileEditor),new LinearLayout.LayoutParams(dp(48),dp(48)));
+        header.addView(row);
+        View divider=new View(this);divider.setBackgroundColor(design.line);
+        LinearLayout.LayoutParams line=new LinearLayout.LayoutParams(-1,dp(1));line.setMargins(dp(17),0,dp(17),0);header.addView(divider,line);
+    }
+
+    private void renderNavigation() {
+        navigation.setBackgroundColor(design.background);
+        navigation.setPadding(dp(7), dp(4), dp(7), dp(5));
+        if (selectionActive()) {
+            renderSelectionBar();
+            return;
+        }
+        for (int i = 0; i < SECTIONS.length; i++) {
+            String item = SECTIONS[i];
+            boolean selected = screen.equals(item);
+            LinearLayout tile = column();
+            tile.setGravity(Gravity.CENTER);
+            tile.setMinimumHeight(dp(52));
+            tile.setBackground(ripple(selected ? design.soft : design.surface, design.radius / 2));
+            tile.setContentDescription(LABELS[i]);
+            tile.setSelected(selected);
+            tile.setFocusable(true);
+            tile.setOnClickListener(view -> { screen = item; selectedAlarms.clear(); selectedNotes.clear(); render(true); });
+            int color = selected ? design.accent : design.muted;
+            ImageView icon = new ImageView(this);
+            icon.setImageResource(ICONS[i]);
+            icon.setImageTintList(ColorStateList.valueOf(color));
+            tile.addView(icon, new LinearLayout.LayoutParams(dp(24), dp(24)));
+            TextView caption = text(LABELS[i], 10, color, true);
+            caption.setGravity(Gravity.CENTER);
+            tile.addView(caption);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -1, 1);
+            params.setMarginEnd(dp(2));
+            navigation.addView(tile, params);
+        }
+    }
+
+    private boolean selectionActive() {
+        return screen.equals("alarms") ? !selectedAlarms.isEmpty()
+                : screen.equals("notes") && !selectedNotes.isEmpty();
+    }
+
+    private void renderSelectionBar() {
+        navigation.setGravity(Gravity.CENTER);
+        if (screen.equals("alarms")) {
+            ImageView delete = iconButton(R.drawable.ic_delete, "Удалить выбранные будильники", this::deleteSelectedAlarms);
+            delete.setImageTintList(ColorStateList.valueOf(design.text));
+            navigation.addView(delete, new LinearLayout.LayoutParams(dp(56), dp(54)));
+        } else {
+            actionInBar("Действия", this::noteSelectionActions);
+            ImageView delete = iconButton(R.drawable.ic_delete, "Удалить выбранные заметки", this::deleteSelectedNotes);
+            delete.setImageTintList(ColorStateList.valueOf(design.text));
+            navigation.addView(delete, new LinearLayout.LayoutParams(dp(54), dp(50)));
+        }
+    }
+
+    private void noteSelectionActions() {
+        List<String> labels = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+        labels.add("Переместить в папку");
+        actions.add(()->{
+            List<String> names=new ArrayList<>(); List<Runnable> moves=new ArrayList<>();
+            names.add("＋ Создать папку");moves.add(()->editFolder("",id->updateSelectedNotes("folder",id)));
+            names.add("Без папки");moves.add(()->updateSelectedNotes("folder",""));
+            for(String id:folders.keySet()){names.add(folderName(id));moves.add(()->updateSelectedNotes("folder",id));}
+            showPopup("Переместить в папку",names,moves);
+        });
+
+        boolean allPinned = notes.stream().filter(note -> selectedNotes.contains(note.getId()))
+                .allMatch(note -> flag(note, "pinned"));
+        labels.add(archive ? "Вернуть из архива" : "В архив");
+        actions.add(() -> updateSelectedNotes("archived", !archive));
+        labels.add(allPinned ? "Открепить" : "Закрепить");
+        actions.add(() -> updateSelectedNotes("pinned", !allPinned));
+        labels.add("Отметить выполненными");
+        actions.add(() -> updateSelectedNotes("done", true));
+        if (selectedNotes.size() == 1) {
+            String id = selectedNotes.iterator().next();
+            for (DocumentSnapshot note : notes) if (note.getId().equals(id)) {
+                labels.add("Сделать копию");
+                actions.add(() -> { selectedNotes.clear(); render(false); editNote(note, true, null); });
+                break;
+            }
+        }
+        showPopup("Действия с заметками", labels, actions);
+    }
+
+    private void actionInBar(String label, Runnable action) {
+        TextView button = smallButton(label, false, action);
+        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(0, dp(48), 1);
+        size.setMargins(dp(4), dp(2), dp(4), dp(2));
+        navigation.addView(button, size);
+    }
+
+    private void selectionHeader(int count, Runnable selectAll, Runnable close) {
+        LinearLayout bar = row();
+        TextView label = text("Выбрано: " + count, 21, design.text, true);
+        label.setGravity(Gravity.CENTER_VERTICAL);
+        bar.addView(label, new LinearLayout.LayoutParams(0, dp(54), 1));
+        ImageView all = iconButton(R.drawable.ic_select_all, "Выбрать все", selectAll);
+        bar.addView(all, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        ImageView cancel = iconButton(R.drawable.ic_close, "Снять выделение", close);
+        LinearLayout.LayoutParams cancelSize = new LinearLayout.LayoutParams(dp(48), dp(48));
+        cancelSize.leftMargin = dp(10);
+        bar.addView(cancel, cancelSize);
+        content.addView(bar);
+    }
+
+    private void deleteSelectedAlarms() {
+            List<String> ids = new ArrayList<>(selectedAlarms);
+            selectedAlarms.clear();
+            render(false);
+            com.google.firebase.firestore.WriteBatch batch = database.batch();
+            int count = 0;
+            for (String id : ids) {
+                if (Schedule.LEGACY.equals(id)) batch.update(roomRef(), "alarmAt", 0L,
+                        "alarmVersion", UUID.randomUUID().toString());
+                else batch.delete(roomRef().collection("schedules").document(id));
+                if (++count == 200) {
+                    batch.commit().addOnFailureListener(error -> tell("Не удалось удалить часть будильников."));
+                    batch = database.batch();
+                    count = 0;
+                }
+            }
+            if (count > 0) batch.commit().addOnFailureListener(error -> tell("Не удалось удалить будильники."));
+    }
+
+    private void deleteSelectedNotes() {
+            List<String> ids = new ArrayList<>(selectedNotes);
+            selectedNotes.clear();
+            render(false);
+            com.google.firebase.firestore.WriteBatch batch = database.batch();
+            int count = 0;
+            for (String id : ids) {
+                batch.delete(roomRef().collection("notes").document(id));
+                if (++count == 200) {
+                    batch.commit().addOnFailureListener(error -> tell("Не удалось удалить часть заметок."));
+                    batch = database.batch(); count = 0;
+                }
+            }
+            if (count > 0) batch.commit().addOnFailureListener(error -> tell("Не удалось удалить заметки."));
+    }
+
+    private void updateSelectedNotes(String field, Object value) {
+        List<String> ids = new ArrayList<>(selectedNotes);
+        selectedNotes.clear();
+        render(false);
+        com.google.firebase.firestore.WriteBatch batch = database.batch();
+        int count = 0;
+        for (String id : ids) {
+            batch.update(roomRef().collection("notes").document(id), field, value,
+                    "updated", FieldValue.serverTimestamp());
+            if (++count == 200) {
+                batch.commit().addOnFailureListener(error -> tell("Не удалось обновить часть заметок."));
+                batch = database.batch(); count = 0;
+            }
+        }
+        if (count > 0) batch.commit().addOnFailureListener(error -> tell("Не удалось обновить заметки."));
+    }
+
+    private void renderToday() {
+        String date = LocalDate.now().format(DateTimeFormatter.ofPattern("EEEE, d MMMM", RU));
+        addText(content, capitalize(date), 13, design.muted, false);
+        heading("Сегодня");
+        if (room.getMetadata().isFromCache()) addText(content, "Офлайн · сохранённые данные", 12, design.muted, false);
+
+        if (AlarmSound.ringing()) {
+            LinearLayout ringing = card(content);
+            addText(ringing, "Будильник звонит", 17, design.text, true);
+            button(ringing, "Выключить звук", true, () -> {
+                AlarmSound.dismiss(this);
+                handler.postDelayed(() -> render(false), 100);
+            });
+            button(ringing, "Отложить на " + preferences.getInt("snoozeMinutes", 5) + " мин", false, () -> {
+                AlarmSound.defer(this);
+                handler.postDelayed(() -> render(false), 100);
+            });
+        }
+        long now = System.currentTimeMillis();
+        Schedule next = allAlarms().stream().filter(alarm -> alarm.next(now) > 0)
+                .min(Comparator.comparingLong(alarm -> alarm.next(now))).orElse(null);
+        if (next != null) alarmCard(content, next, true);
+        else {
+            LinearLayout panel = card(content);
+            addText(panel, "Общий будильник", 18, design.text, true);
+            addText(panel, "На ближайшее время ничего не запланировано", 14, design.muted, false);
+            button(panel, "Поставить будильник", true, () -> editAlarm(null));
+        }
+        if (next != null && (!preferences.getBoolean("allowAlarms", false) || !AlarmReceiver.canSchedule(this))) {
+            button(content, "Разрешить будильник на этом телефоне", false, () -> alarmPermission(true));
+        }
+        section("Будильники","+",()->editAlarm(null));
+        allAlarms().stream().filter(alarm->"both".equals(alarm.target())||mine(alarm))
+            .sorted(Comparator.comparing(alarm->Design.formatTime(alarm.at()))).limit(3)
+            .forEach(alarm->alarmCard(content,alarm,false));
+        section("Общие заметки", "+", () -> editNote(null, false, null));
+        LocalDate today = LocalDate.now();
+        long from = today.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        long to = today.plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        List<DocumentSnapshot> due = notes.stream().filter(note -> !flag(note, "archived")
+                && Schedule.number(note, "dueAt") >= from && Schedule.number(note, "dueAt") < to)
+                .sorted(Comparator.comparingLong(note -> Schedule.number(note, "dueAt")))
+                .collect(java.util.stream.Collectors.toList());
+        if (due.isEmpty()) {
+            due = notes.stream().filter(note -> !flag(note, "archived") && !flag(note, "pinned"))
+                    .limit(3).collect(java.util.stream.Collectors.toList());
+        }
+        if (due.isEmpty()) addText(content, "Заметок пока нет", 14, design.muted, false);
+        for (DocumentSnapshot note : due) noteCard(content, note, false);
+        notes.stream().filter(note -> flag(note, "pinned") && !flag(note, "archived")).findFirst().ifPresent(note -> {
+            section("Закреплённое", "", null);
+            noteCard(content, note, false);
+        });
+    }
+
+    private void renderAlarms() {
+        if (selectedAlarms.isEmpty()) heading("Будильники");
+        else selectionHeader(selectedAlarms.size(), () -> {
+            selectedAlarms.clear();
+            for (Schedule alarm : visibleAlarms()) selectedAlarms.add(alarm.id());
+            render(false);
+        }, () -> { selectedAlarms.clear(); render(false); });
+        LinearLayout tabs = row();
+        String[] names = {"Общие", "Мои", members().size()==2 ? profileName(partner()) : personFilter.isEmpty() ? "Участники ▾" : profileName(personFilter) + " ▾"};
+        for (int i = 0; i < names.length; i++) {
+            int index = i;
+            TextView tab = text(names[i], 13, i == alarmFilter ? design.surface : design.accent, true);
+            tab.setSingleLine(); tab.setEllipsize(android.text.TextUtils.TruncateAt.END); tab.setGravity(Gravity.CENTER);
+            tab.setMinHeight(dp(44));
+            tab.setBackground(ripple(i == alarmFilter ? design.accent : design.soft, 14));
+            tab.setOnClickListener(view -> { if(index==2 && members().size()>2){ pickMember(tab); return; } if(index==2) personFilter=partner(); alarmFilter = index; selectedAlarms.clear(); render(false); });
+            LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(0, dp(46), 1);
+            size.setMargins(dp(5), dp(8), dp(5), dp(9));
+            tabs.addView(tab, size);
+        }
+        content.addView(tabs);
+        if (!preferences.getBoolean("allowAlarms", false) || !AlarmReceiver.canSchedule(this)) {
+            content.addView(smallButton("Разрешить звонки на телефоне", false, () -> alarmPermission(true)));
+        }
+        String[] filters={"Все будильники","Включённые","Выключенные"};
+        TextView filter=smallButton(filters[alarmVisibility]+" ▾",false,()->{});
+        filter.setOnClickListener(view->showPopup(filter,java.util.Arrays.asList(filters),java.util.Arrays.asList(
+            ()->setAlarmVisibility(0),()->setAlarmVisibility(1),()->setAlarmVisibility(2))));
+        content.addView(filter);
+        List<Schedule> all = visibleAlarms();
+        long now = System.currentTimeMillis();
+        all.sort(Comparator.comparing(alarm -> Design.formatTime(alarm.at())));
+        if (schedulesLoaded && all.isEmpty()) addText(content, "Здесь пока нет будильников", 14, design.muted, false);
+        for (Schedule alarm : all) alarmCard(content, alarm, false);
+        if (selectedAlarms.isEmpty()) {
+            floatingAdd("Добавить будильник",()->editAlarm(null));
+        }
+    }
+
+    private void setAlarmVisibility(int value){
+        alarmVisibility=value;selectedAlarms.clear();render(false);
+    }
+
+    private List<Schedule> visibleAlarms() {
+        List<Schedule> all = allAlarms();
+        all.removeIf(alarm -> alarmFilter == 0 ? !"both".equals(alarm.target())
+                : alarmFilter == 1 ? !mine(alarm) : !(other(alarm) && (personFilter.isEmpty() || resolved(alarm).equals(personFilter))));
+        all.removeIf(alarm->alarmVisibility!=0 && pendingAlarmStates.getOrDefault(alarm.id(),alarm.enabled())!=(alarmVisibility==1));
+        return all;
+    }
+
+    private List<Schedule> allAlarms() {
+        List<Schedule> all = new ArrayList<>();
+        for(Schedule alarm:alarms)all.add(LocalAlarms.isDismissed(this,alarm)?alarm.disabledLocally():alarm);
+        if (room != null) {
+            Schedule legacy = Schedule.legacy(room);
+            if (legacy != null) all.add(LocalAlarms.isDismissed(this,legacy)?legacy.disabledLocally():legacy);
+        }
+        return all;
+    }
+
+    private boolean mine(Schedule alarm) {
+        return uid.equals(resolved(alarm));
+    }
+
+    private boolean other(Schedule alarm) {
+        return !"both".equals(alarm.target()) && !mine(alarm);
+    }
+
+    private void alarmCard(LinearLayout parent, Schedule alarm, boolean hero) {
+        long next = alarm.next(System.currentTimeMillis());
+        boolean selected = !hero && selectedAlarms.contains(alarm.id());
+        LinearLayout card = row();
+        card.setPadding(dp(20), dp(18), dp(14), dp(18));
+        card.setBackground(shape(selected ? design.soft : hero ? design.hero : design.surface,
+                design.radius, selected ? design.accent : design.line));
+        LinearLayout.LayoutParams placement = new LinearLayout.LayoutParams(-1, -2);
+        placement.topMargin = dp(12);
+        parent.addView(card, placement);
+        card.setOnClickListener(view -> {
+            if (!hero && screen.equals("alarms") && !selectedAlarms.isEmpty()) toggleAlarmSelection(alarm.id());
+            else editAlarm(alarm);
+        });
+        if (!hero && screen.equals("alarms")) card.setOnLongClickListener(view -> { toggleAlarmSelection(alarm.id()); return true; });
+        card.setFocusable(true);
+        LinearLayout info = column();
+        card.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+        int color = hero ? design.heroText : design.text;
+        if(hero)addText(info,"БЛИЖАЙШИЙ БУДИЛЬНИК",11,design.muted,false);
+        TextView time = addText(info, Design.formatTime(hero && next > 0 ? next : alarm.at()), hero ? 64 : 32,
+                alarm.enabled() ? color : design.muted, false);
+        time.setTypeface(design.clock);
+        time.setIncludeFontPadding(false);
+        String subtitle = next > 0 ? remaining(next) : alarm.days() == 0 ? "Однократно" : dayNames(alarm.days());
+        addText(info, subtitle + "  ·  " + alarm.title(), 13, design.muted, false);
+        if (hero) {
+            String target = "both".equals(alarm.target()) ? "Всем" : mine(alarm) ? "Мне" : profileName(resolved(alarm));
+            addText(info, target, 12, design.muted, false);
+        }
+        if(hero){
+            CalendarDial dial=new CalendarDial(next>0?next:alarm.at());
+            card.addView(dial,new LinearLayout.LayoutParams(dp(68),dp(68)));
+        }
+        if (!selectedAlarms.isEmpty() && !hero) {
+            TextView mark = text(selected ? "✓" : "", 23, design.accent, true);
+            mark.setGravity(Gravity.CENTER);
+            mark.setBackground(shape(selected ? design.surface : design.background, 18, design.accent));
+            card.addView(mark, new LinearLayout.LayoutParams(dp(38), dp(38)));
+        } else if (!hero) {
+            FrameLayout track = new FrameLayout(this);
+            boolean enabled=pendingAlarmStates.getOrDefault(alarm.id(),alarm.enabled());
+            track.setEnabled(!pendingAlarmStates.containsKey(alarm.id()));
+            track.setContentDescription((enabled ? "Выключить" : "Включить") + " будильник " + alarm.title());
+            track.setBackground(shape(enabled ? design.accent : design.dark ? 0xff555555 : 0xffcccccc, 25, 0));
+            View thumb = new View(this);
+            thumb.setBackground(shape(design.dark && design.style == 5 ? 0xff111111 : 0xffffffff, 20, 0));
+            FrameLayout.LayoutParams thumbSize = new FrameLayout.LayoutParams(dp(30), dp(30),
+                    (enabled ? Gravity.END : Gravity.START) | Gravity.CENTER_VERTICAL);
+            thumbSize.setMargins(dp(5), 0, dp(5), 0);
+            track.addView(thumb, thumbSize);
+            track.setOnClickListener(view -> {
+                track.setEnabled(false);
+                pendingAlarmStates.put(alarm.id(),!enabled);
+                track.setBackground(shape(!enabled?design.accent:design.dark?0xff555555:0xffcccccc,25,0));
+                thumb.animate().translationX(dp(enabled?-28:28)).setDuration(145).start();
+                saveAlarm(alarm,switchAlarm(alarm,!enabled),saved->{
+                    pendingAlarmStates.remove(alarm.id());
+                    if(!saved)render(false);
+                });
+            });
+            LinearLayout.LayoutParams trackSize = new LinearLayout.LayoutParams(dp(68), dp(40));
+            trackSize.leftMargin = dp(12);
+            card.addView(track, trackSize);
+        }
+        if(!hero && screen.equals("alarms") && selectedAlarms.isEmpty())swipe(parent,card,true,()->{selectedAlarms.add(alarm.id());render(false);deleteSelectedAlarms();});
+    }
+
+    private void toggleAlarmSelection(String id) {
+        if (!selectedAlarms.add(id)) selectedAlarms.remove(id);
+        render(false);
+    }
+
+    private boolean confirmed(String device, Schedule alarm, long time) {
+        if (Schedule.LEGACY.equals(alarm.id())) {
+            DocumentSnapshot status = legacyStatuses.get(device);
+            return status != null && alarm.version().equals(status.getString("version"));
+        }
+        DocumentSnapshot item = statuses.get(device);
+        if (item == null || !(item.get("installed") instanceof Map<?, ?> entries)
+                || !(entries.get(alarm.id()) instanceof Map<?, ?> state)) return false;
+        return alarm.version().equals(state.get("version")) && state.get("time") instanceof Number at && at.longValue() == time;
+    }
+
+    private void editAlarm(Schedule original) {
+        ZoneId zone = original == null ? ZoneId.systemDefault() : original.timeZone();
+        long now = System.currentTimeMillis();
+        long previous = original == null ? 0 : original.next(now);
+        long current = previous > 0 ? previous : original == null ? now + 300_000L : original.at();
+        ZonedDateTime initial = Instant.ofEpochMilli(current).atZone(zone);
+        LocalDate[] date = {initial.toLocalDate()};
+        int rememberedTime=preferences.getInt("lastAlarmTime",-1);
+        if(original==null&&rememberedTime>=0&&rememberedTime<1440){
+            initial=Schedule.upcomingAt(ZonedDateTime.now(zone),
+                    java.time.LocalTime.of(rememberedTime/60,rememberedTime%60));
+            date[0]=initial.toLocalDate();
+        }
+        int[] days = {original == null ? preferences.getInt("lastAlarmDays",0) : original.days()};
+        boolean[] dated = {days[0] == 0};
+        String initialTarget = original == null ? (screen.equals("alarms")
+                ? alarmFilter == 0 ? "both" : alarmFilter == 1 ? uid : personFilter.isEmpty() ? (partner().isEmpty() ? "other" : partner()) : personFilter
+                : "both") : original.target();
+        if (original != null && "other".equals(initialTarget) && !partner().isEmpty())
+            initialTarget = resolved(original);
+        String[] target = {initialTarget};
+        android.app.Dialog editor = new android.app.Dialog(this, android.R.style.Theme_Material_Light_NoActionBar);
+        LinearLayout page = column();
+        page.setPadding(dp(20), dp(10), dp(20), dp(20));
+        page.setBackgroundColor(design.background);
+        LinearLayout top = row();
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.addView(iconButton(R.drawable.ic_close,"Закрыть",editor::dismiss),new LinearLayout.LayoutParams(dp(44),dp(44)));
+        TextView caption = text(original == null ? "Новый будильник" : "Будильник", 21, design.text, true);
+        caption.setGravity(Gravity.CENTER);
+        top.addView(caption, new LinearLayout.LayoutParams(0, -2, 1));
+        top.addView(text("", 20, design.text, false), new LinearLayout.LayoutParams(dp(48), dp(48)));
+        page.addView(top);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(false);
+        LinearLayout form = column();
+        scroll.addView(form);
+        page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        LinearLayout wheels = row();
+        wheels.setGravity(Gravity.CENTER);
+        android.widget.NumberPicker hours = wheel(23, initial.getHour());
+        android.widget.NumberPicker minutes = wheel(59, initial.getMinute());
+        wheels.addView(hours, new LinearLayout.LayoutParams(0, dp(220), 1));
+        TextView colon = text(":", 32, design.text, true);
+        wheels.addView(colon);
+        wheels.addView(minutes, new LinearLayout.LayoutParams(0, dp(220), 1));
+        form.addView(wheels);
+        TextView countdown = addText(form, "", 13, design.muted, false);
+        countdown.setGravity(Gravity.CENTER);
+        EditText title = input("Надпись будильника", 80, 1);
+        title.setText(original == null ? preferences.getString("lastAlarmTitle","Подъём") : original.title());
+        LinearLayout.LayoutParams titleSpace = new LinearLayout.LayoutParams(-1, dp(58));
+        titleSpace.topMargin = dp(24);
+        form.addView(title, titleSpace);
+        LinearLayout mode = row();
+        TextView repeat = text("Повтор по дням", 14, design.text, true);
+        TextView onDate = text("Выбрать дату", 14, design.text, true);
+        for (TextView item : new TextView[]{repeat, onDate}) {
+            item.setGravity(Gravity.CENTER);
+            item.setMinHeight(dp(48));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(48), 1);
+            params.setMargins(dp(6), dp(18), dp(6), dp(12));
+            mode.addView(item, params);
+        }
+        form.addView(mode);
+        LinearLayout weekdays = row();
+        weekdays.setGravity(Gravity.CENTER);
+        for (int i = 0; i < 7; i++) {
+            final int bit = 1 << i;
+            TextView day = text(Schedule.DAYS[i], 12, design.text, true);
+            day.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(0, dp(42), 1);
+            size.setMargins(dp(3), 0, dp(3), 0);
+            weekdays.addView(day, size);
+            day.setOnClickListener(view -> {
+                days[0] ^= bit;
+                day.setBackground(ripple((days[0] & bit) != 0 ? design.accent : design.soft, 20));
+                day.setTextColor((days[0] & bit) != 0 ? design.surface : design.text);
+            });
+        }
+        form.addView(weekdays);
+        TextView dateValue = text("", 16, design.accent, true);
+        dateValue.setGravity(Gravity.CENTER);
+        dateValue.setMinHeight(dp(56));
+        dateValue.setBackground(ripple(design.soft, 14));
+        dateValue.setOnClickListener(view -> chooseAlarmDate(date[0], selected -> {
+            date[0] = selected;
+            dateValue.setText(selected.format(DateTimeFormatter.ofPattern("d MMMM yyyy", RU)) + "  ›");
+        }));
+        form.addView(dateValue);
+        Runnable modeDisplay = () -> {
+            repeat.setBackground(ripple(!dated[0] ? design.accent : design.soft, 14));
+            onDate.setBackground(ripple(dated[0] ? design.accent : design.soft, 14));
+            repeat.setTextColor(!dated[0] ? design.surface : design.text);
+            onDate.setTextColor(dated[0] ? design.surface : design.text);
+            weekdays.setVisibility(dated[0] ? View.GONE : View.VISIBLE);
+            dateValue.setVisibility(dated[0] ? View.VISIBLE : View.GONE);
+            dateValue.setText(date[0].format(DateTimeFormatter.ofPattern("d MMMM yyyy", RU)) + "  ›");
+        };
+        repeat.setOnClickListener(view -> { dated[0] = false; modeDisplay.run(); });
+        onDate.setOnClickListener(view -> { dated[0] = true; modeDisplay.run(); });
+        for (int i = 0; i < weekdays.getChildCount(); i++) {
+            TextView item = (TextView) weekdays.getChildAt(i);
+            boolean selected = (days[0] & (1 << i)) != 0;
+            item.setBackground(ripple(selected ? design.accent : design.soft, 20));
+            item.setTextColor(selected ? design.surface : design.text);
+        }
+        modeDisplay.run();
+        TextView recipient = text("", 15, design.text, true);
+        recipient.setPadding(dp(18), 0, dp(18), 0);
+        recipient.setGravity(Gravity.CENTER_VERTICAL);
+        recipient.setMinHeight(dp(58));
+        recipient.setBackground(ripple(design.surface, 14));
+        LinearLayout.LayoutParams recipientSpace = new LinearLayout.LayoutParams(-1, dp(58));
+        recipientSpace.topMargin = dp(20);
+        form.addView(recipient, recipientSpace);
+        Runnable targetLabel = () -> recipient.setText("Звонить: " + ("both".equals(target[0]) ? "всем" : uid.equals(target[0]) ? "мне" : "other".equals(target[0]) ? "будущему участнику" : profileName(target[0])) + "  ▾");
+        targetLabel.run();
+        recipient.setOnClickListener(view -> {
+            List<String> labels = new ArrayList<>();
+            List<Runnable> actions = new ArrayList<>();
+            labels.add("Всем"); actions.add(() -> { target[0] = "both"; targetLabel.run(); });
+            labels.add("Мне"); actions.add(() -> { target[0] = uid; targetLabel.run(); });
+            for(String id : members()) if(!id.equals(uid)){
+                labels.add(profileAvatar(id)+"  "+profileName(id)); actions.add(()->{target[0]=id; targetLabel.run();});
+            }
+            if(partner().isEmpty()){labels.add("Будущему участнику"); actions.add(()->{target[0]="other";targetLabel.run();});}
+            showPopup(recipient, labels, actions);
+        });
+        if (original != null && original.days() != 0 && original.next(now) > 0) {
+            boolean skipped = original.skip() > now;
+            TextView skip = smallButton(skipped ? "Вернуть ближайший звонок" : "Пропустить ближайший звонок",
+                    false, () -> {
+                        saveAlarm(original, revised(original,
+                                skipped ? 0 : original.next(System.currentTimeMillis()), original.enabled()));
+                        editor.dismiss();
+                    });
+            LinearLayout.LayoutParams skipSpace = new LinearLayout.LayoutParams(-1, dp(48));
+            skipSpace.topMargin = dp(20);
+            form.addView(skip, skipSpace);
+        }
+        TextView save = smallButton("Сохранить", true, () -> {
+            String value = title.getText().toString().trim();
+            if (value.isEmpty()) { title.setError("Введите надпись"); return; }
+            LocalDate selectedDate = date[0];
+            long at = selectedDate.atTime(hours.getValue(), minutes.getValue()).atZone(zone).toInstant().toEpochMilli();
+            int repeatDays = dated[0] ? 0 : days[0];
+            if (dated[0] && (original == null || original.enabled()) && at <= System.currentTimeMillis()) { tell("Выберите будущее время"); return; }
+            if (!dated[0] && repeatDays == 0) { tell("Выберите дни повтора"); return; }
+            boolean unchanged = original != null && repeatDays == original.days() && at == previous;
+            String id = original == null || Schedule.LEGACY.equals(original.id())
+                    ? roomRef().collection("schedules").document().getId() : original.id();
+            Schedule alarm = new Schedule(id, value, unchanged ? original.at() : at, repeatDays, zone.getId(),
+                    unchanged ? original.skip() : 0, original == null || original.enabled(), UUID.randomUUID().toString(), uid, false, target[0]);
+            if(screen.equals("alarms")){
+                alarmFilter="both".equals(target[0])?0:uid.equals(target[0])?1:2;
+                if(alarmFilter==2)personFilter="other".equals(target[0])?"":target[0];
+            }
+            if(original==null)preferences.edit().putString("lastAlarmTitle",value)
+                    .putInt("lastAlarmTime",hours.getValue()*60+minutes.getValue())
+                    .putInt("lastAlarmDays",repeatDays).apply();
+            saveAlarm(original, alarm);
+            editor.dismiss();
+        });
+        save.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams saveSize = new LinearLayout.LayoutParams(-1, dp(56));
+        saveSize.topMargin = dp(12);
+        page.addView(save, saveSize);
+        editor.setContentView(page);
+        editor.show();
+        editor.getWindow().setLayout(-1, -1);
+        editor.getWindow().setStatusBarColor(design.background);
+        editor.getWindow().setNavigationBarColor(design.background);
+        editor.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+    }
+
+    private void chooseAlarmDate(LocalDate initial, java.util.function.Consumer<LocalDate> accept) {
+        android.app.Dialog picker = new android.app.Dialog(this, android.R.style.Theme_Material_Light_NoActionBar);
+        LinearLayout page = column();
+        page.setPadding(dp(20), dp(18), dp(20), dp(24));
+        page.setBackgroundColor(design.background);
+        TextView heading = addText(page, "Выбрать дату", 22, design.text, true);
+        heading.setGravity(Gravity.CENTER);
+        LinearLayout wheels = row();
+        wheels.setGravity(Gravity.CENTER);
+        android.widget.NumberPicker day = wheel(31, initial.getDayOfMonth());
+        day.setMinValue(1);
+        android.widget.NumberPicker month = wheel(12, initial.getMonthValue());
+        month.setMinValue(1);
+        android.widget.NumberPicker year = wheel(2100, initial.getYear());
+        year.setMinValue(LocalDate.now().getYear());
+        wheels.addView(day, new LinearLayout.LayoutParams(0, dp(220), 1));
+        wheels.addView(month, new LinearLayout.LayoutParams(0, dp(220), 1));
+        wheels.addView(year, new LinearLayout.LayoutParams(0, dp(220), 1));
+        page.addView(wheels);
+        button(page, "Готово", true, () -> {
+            int safeDay = Math.min(day.getValue(), java.time.YearMonth.of(year.getValue(), month.getValue()).lengthOfMonth());
+            accept.accept(LocalDate.of(year.getValue(), month.getValue(), safeDay));
+            picker.dismiss();
+        });
+        picker.setContentView(page);
+        picker.show();
+        picker.getWindow().setLayout(-1, -2);
+        picker.getWindow().setNavigationBarColor(design.background);
+    }
+
+    private Schedule switchAlarm(Schedule alarm,boolean enabled){
+        if(!enabled || alarm.days()!=0 || alarm.at()>System.currentTimeMillis())return revised(alarm,0,enabled);
+        ZoneId zone=alarm.timeZone();
+        java.time.LocalTime time=Instant.ofEpochMilli(alarm.at()).atZone(zone).toLocalTime();
+        long next=Schedule.upcomingAt(ZonedDateTime.now(zone),time).toInstant().toEpochMilli();
+        return new Schedule(alarm.id(),alarm.title(),next,0,zone.getId(),0,true,
+                UUID.randomUUID().toString(),uid,false,resolved(alarm));
+    }
+
+    private Schedule revised(Schedule alarm,long skip,boolean enabled){
+        return new Schedule(alarm.id(),alarm.title(),alarm.at(),alarm.days(),alarm.zone(),skip,enabled,
+                UUID.randomUUID().toString(),uid,false,resolved(alarm));
+    }
+    private void saveAlarm(Schedule original,Schedule alarm){
+        saveAlarm(original,alarm,saved->{});
+    }
+    private void saveAlarm(Schedule original,Schedule alarm,java.util.function.Consumer<Boolean> result){
+        DocumentReference roomReference = roomRef();
+        boolean legacy = original != null && Schedule.LEGACY.equals(original.id());
+        String id = Schedule.LEGACY.equals(alarm.id()) ? roomReference.collection("schedules").document().getId() : alarm.id();
+        DocumentReference target = roomReference.collection("schedules").document(id);
+        if (original == null) {
+            target.set(alarm.cloudFields()).addOnFailureListener(error -> tell("Не удалось сохранить будильник."));
+            return;
+        }
+        database.runTransaction(transaction -> {
+            DocumentSnapshot current = transaction.get(legacy ? roomReference : target);
+            if (!current.exists() || !original.version().equals(Schedule.text(current, legacy ? "alarmVersion" : "version"))) {
+                return false;
+            }
+            if (legacy) transaction.update(roomReference, "alarmAt", 0L, "alarmVersion", UUID.randomUUID().toString());
+            transaction.set(target, alarm.cloudFields());
+            return true;
+        }).addOnSuccessListener(saved -> {
+            if (!saved) tell("Будильник уже изменён на другом устройстве.");
+            result.accept(saved);
+        }).addOnFailureListener(error -> {result.accept(false);tell("Не удалось сохранить будильник. Проверьте интернет.");});
+    }
+
+    private void floatingAdd(String label,Runnable callback){
+        ImageView add=iconButton(R.drawable.ic_add,label,callback);
+        add.setBackground(ripple(design.accent,32));add.setImageTintList(ColorStateList.valueOf(design.surface));
+        add.setElevation(dp(5));
+        FrameLayout.LayoutParams position=new FrameLayout.LayoutParams(dp(58),dp(58),Gravity.END|Gravity.BOTTOM);
+        position.setMargins(0,0,dp(18),dp(14));stage.addView(add,position);
+        content.setPadding(dp(17),dp(11),dp(17),dp(90));
+    }
+
+    private void renderNotes() {
+        if (selectedNotes.isEmpty()) heading("Заметки");
+        else selectionHeader(selectedNotes.size(), () -> {
+            for (DocumentSnapshot note : notes) if (flag(note, "archived") == archive && inFolder(note) && matchesSearch(note)) selectedNotes.add(note.getId());
+            render(false);
+        }, () -> { selectedNotes.clear(); render(false); });
+        if(selectedNotes.isEmpty()){
+            folderBar();
+            floatingAdd("Добавить заметку",()->{
+                if(archive)openFolder("",false);
+                editNote(null,false,null);
+            });
+        }
+        if(selectedNotes.isEmpty()){
+            EditText search=input("Найти заметку",100,1);noteSearch=search;search.setText(noteQuery);
+            content.addView(search);
+            LinearLayout results=column();content.addView(results);
+            renderNoteResults(results);
+            search.addTextChangedListener(new android.text.TextWatcher(){
+                @Override public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+                @Override public void onTextChanged(CharSequence value,int start,int before,int count){
+                    noteQuery=value.toString();renderNoteResults(results);
+                }
+                @Override public void afterTextChanged(android.text.Editable value){}
+            });
+        }else renderNoteResults(content);
+    }
+
+    private boolean matchesSearch(DocumentSnapshot note){
+        String query=noteQuery.trim().toLowerCase(RU);
+        if(query.isEmpty())return true;
+        return (Schedule.text(note,"text")+" "+Schedule.text(note,"tag")).toLowerCase(RU).contains(query)
+                || NoteItems.read(note).stream().anyMatch(item->item.text().toLowerCase(RU).contains(query));
+    }
+
+    private void renderNoteResults(LinearLayout results){
+        if(results!=content)results.removeAllViews();
+        List<DocumentSnapshot> filtered=new ArrayList<>();
+        for(DocumentSnapshot note:notes)if(flag(note,"archived")==archive&&inFolder(note)&&matchesSearch(note))filtered.add(note);
+        if(!archive)filtered.sort(Comparator.comparing(note->!flag(note,"pinned")));
+        if(filtered.isEmpty())addText(results,noteQuery.trim().isEmpty()?"Здесь пока нет заметок":"Ничего не найдено",15,design.muted,false);
+        for(DocumentSnapshot note:filtered)noteCard(results,note,!archive);
+    }
+
+    private void noteCard(LinearLayout parent, DocumentSnapshot note, boolean showItems) {
+        LinearLayout panel = card(parent);
+        boolean selecting = !selectedNotes.isEmpty() && screen.equals("notes");
+        boolean selected = selectedNotes.contains(note.getId()) && screen.equals("notes");
+        if (selected) panel.setBackground(shape(design.soft, design.radius, design.accent));
+        panel.setOnLongClickListener(view -> { toggleNoteSelection(note.getId()); return true; });
+        panel.setOnClickListener(view -> {
+            if (selecting) toggleNoteSelection(note.getId());
+            else editNote(note, false, null);
+        });
+        LinearLayout title = row();
+        if (selecting) {
+            TextView marker = text(selected ? "✓" : "", 18, design.accent, true);
+            marker.setGravity(Gravity.CENTER);
+            marker.setBackground(shape(selected ? design.surface : design.background, 16, design.accent));
+            LinearLayout.LayoutParams markerSize = new LinearLayout.LayoutParams(dp(34), dp(34));
+            markerSize.rightMargin = dp(12);
+            title.addView(marker, markerSize);
+        } else {
+            CheckBox done = checkbox("", flag(note, "done"));
+            done.setContentDescription("Отметить заметку «" + Schedule.text(note, "text") + "»");
+            done.setOnCheckedChangeListener((view, checked) -> updateNote(note, "done", checked));
+            title.addView(done);
+        }
+        TextView label = text(Schedule.text(note, "text"), 16, design.text, true);
+        if (flag(note, "done")) label.setPaintFlags(label.getPaintFlags() | Paint.STRIKE_THRU_TEXT_FLAG);
+        label.setOnClickListener(view -> {
+            if (selecting) toggleNoteSelection(note.getId());
+            else editNote(note, false, null);
+        });
+        label.setOnLongClickListener(view -> { toggleNoteSelection(note.getId()); return true; });
+        title.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+        panel.addView(title);
+        String imageData=Schedule.text(note,"image");
+        if(!imageData.isEmpty()){
+            android.graphics.Bitmap thumbnail=NotePhoto.thumbnail(imageData);
+            if(thumbnail!=null){
+                ImageView picture=new ImageView(this);
+                picture.setImageBitmap(thumbnail);picture.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                picture.setContentDescription("Открыть фото заметки");
+                picture.setBackground(shape(design.background,16,0));picture.setClipToOutline(true);
+                if(!selecting)picture.setOnClickListener(view->openNotePhoto(imageData));
+                LinearLayout.LayoutParams size=new LinearLayout.LayoutParams(-1,dp(170));
+                size.topMargin=dp(8);size.bottomMargin=dp(10);panel.addView(picture,size);
+            }
+        }
+
+
+        List<String> details = new ArrayList<>();
+        String tag = Schedule.text(note, "tag");
+        if (!tag.isEmpty()) details.add(tag);
+        if (flag(note, "pinned")) details.add("Закреплено");
+        long due = Schedule.number(note, "dueAt");
+        if (due > 0) details.add(format(due, "d MMM · HH:mm"));
+        String author=Schedule.text(note,"author");
+        var image=photoBitmap(profilePhoto(author));
+        if(image!=null){
+            LinearLayout byline=row();
+            ImageView photo=avatarView(image,profileName(author),null);
+            LinearLayout.LayoutParams photoSize=new LinearLayout.LayoutParams(dp(24),dp(24));photoSize.rightMargin=dp(8);
+            byline.addView(photo,photoSize);addText(byline,profileName(author),12,design.muted,false);panel.addView(byline);
+        }else details.add(author.isEmpty()?"Автор не указан":profileAvatar(author)+" "+profileName(author));
+        if (!details.isEmpty()) addText(panel, String.join(" · ", details), 12, design.muted, false);
+
+        List<NoteItems.Item> items = NoteItems.read(note);
+        if (showItems && !selecting) {
+            for (NoteItems.Item item : items) {
+                CheckBox check = checkbox(item.text(), item.done());
+                if (item.done()) check.setPaintFlags(check.getPaintFlags() | Paint.STRIKE_THRU_TEXT_FLAG);
+                check.setOnCheckedChangeListener((view, checked) -> note.getReference()
+                        .update(FieldPath.of("items", item.id(), "done"), checked,
+                                FieldPath.of("updated"), FieldValue.serverTimestamp())
+                        .addOnFailureListener(error -> tell("Не удалось обновить пункт списка.")));
+                panel.addView(check);
+            }
+        } else if (!items.isEmpty()) {
+            long completed = items.stream().filter(NoteItems.Item::done).count();
+            addText(panel, "Список · " + completed + " из " + items.size(), 12, design.muted, false);
+        }
+        if(!selecting && screen.equals("notes")){
+            {
+                ImageView move=iconButton(R.drawable.ic_folder_move,"Переместить в папку",()->{});
+                move.setOnClickListener(v->folderPicker(move,id->updateNote(note,"folder",id)));
+                move.setOnLongClickListener(v->v.startDragAndDrop(android.content.ClipData.newPlainText("note",note.getId()),
+                        new View.DragShadowBuilder(v),note,0));
+                title.addView(move,new LinearLayout.LayoutParams(dp(44),dp(44)));
+            }
+            swipe(parent,panel,false,()->updateNote(note,"archived",!flag(note,"archived")));
+        }
+    }
+
+    private void toggleNoteSelection(String id) {
+        if (!selectedNotes.add(id)) selectedNotes.remove(id);
+        render(false);
+    }
+
+    private void updateNote(DocumentSnapshot note, String field, Object value) {
+        note.getReference().update(field, value, "updated", FieldValue.serverTimestamp())
+                .addOnFailureListener(error -> tell("Не удалось обновить заметку."));
+    }
+
+    private void editNote(DocumentSnapshot original, boolean copy, String[] template) {
+        DocumentSnapshot existing = copy ? null : original;
+        List<NoteItems.Item> oldItems = NoteItems.read(original);
+        LinearLayout box = fields();
+        EditText text = input("Текст заметки", 4000, 2);
+        EditText tag = input("Метка", 40, 1);
+        EditText checklist = input("По одному пункту на строку", 6500, 3);
+        if (original != null) {
+            text.setText(Schedule.text(original, "text"));
+            tag.setText(Schedule.text(original, "tag"));
+            checklist.setText(oldItems.stream().map(NoteItems.Item::text).collect(java.util.stream.Collectors.joining("\n")));
+        } else if (template != null) {
+            text.setText(template[0]);
+            checklist.setText(template[1]);
+        }
+        String folderId=existing==null?folderFilter:Schedule.text(existing,"folder");
+        String[] folder={folders.containsKey(folderId)?folderId:""};
+        TextView move = smallButton(folderName(folder[0])+" ▾",false,()->{});
+        move.setOnClickListener(v->folderPicker(move,id->{folder[0]=id;move.setText(folderName(id)+" ▾");}));
+        box.addView(move);
+        box.addView(text);
+        String initialImage=original==null?"":Schedule.text(original,"image");
+        String[] attachment={initialImage};
+        boolean[] loading={false};
+        ImageView draftPhoto=new ImageView(this);draftPhoto.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        TextView removePhoto=smallButton("Убрать фото",false,()->{});
+        TextView pickPhoto=smallButton("＋ Добавить фото",false,()->{});
+        Runnable refreshPhoto=()->{
+            boolean hasPhoto=!attachment[0].isEmpty();
+            draftPhoto.setVisibility(hasPhoto?View.VISIBLE:View.GONE);
+            draftPhoto.setImageBitmap(hasPhoto?NotePhoto.thumbnail(attachment[0]):null);
+            pickPhoto.setText(loading[0]?"Загрузка…":hasPhoto?"Заменить фото":"＋ Добавить фото");
+            pickPhoto.setEnabled(!loading[0]);
+            removePhoto.setVisibility(hasPhoto&&!loading[0]?View.VISIBLE:View.GONE);
+        };
+        pickPhoto.setOnClickListener(view->{
+            notePhotoReceiver=value->{loading[0]=false;if(value!=null)attachment[0]=value;refreshPhoto.run();};
+            loading[0]=true;refreshPhoto.run();
+            try{startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE),6);}
+            catch(android.content.ActivityNotFoundException error){
+                notePhotoReceiver=null;loading[0]=false;refreshPhoto.run();tell("Не удалось открыть выбор изображения");
+            }
+        });
+        removePhoto.setOnClickListener(view->{attachment[0]="";refreshPhoto.run();});
+        box.addView(draftPhoto,new LinearLayout.LayoutParams(-1,dp(144)));
+        box.addView(pickPhoto);box.addView(removePhoto);refreshPhoto.run();
+
+        box.addView(tag);
+        addText(box, "Чек-лист", 15, design.text, true);
+        box.addView(checklist);
+        addText(box, "Срок и напоминание", 15, design.text, true);
+        long originalDue = existing == null ? 0 : Schedule.number(existing, "dueAt");
+        long[] due = {originalDue};
+        Button dueButton = editorButton(due[0] == 0 ? "Указать срок" : format(due[0], "d MMM · HH:mm"));
+        dueButton.setOnClickListener(view -> pickDateTime(Math.max(due[0], System.currentTimeMillis() + 300_000L),
+                ZoneId.systemDefault(), value -> { due[0] = value; dueButton.setText(format(value, "d MMM · HH:mm")); }));
+        box.addView(dueButton);
+        String[] scopes = {"none", "self", "other", "both"};
+        String[] reminders = {"Без напоминания", "Только мне", "Первому партнёру", "Всей группе"};
+        String currentReminder = existing == null ? "none" : Schedule.text(existing, "reminder");
+        if (existing != null && !uid.equals(Schedule.text(existing, "reminderOwner"))) {
+            if ("self".equals(currentReminder)) currentReminder = "other";
+            else if ("other".equals(currentReminder)) currentReminder = "self";
+        }
+        int initial = 0;
+        for (int i = 0; i < scopes.length; i++) if (scopes[i].equals(currentReminder)) initial = i;
+        int originalChoice = initial;
+        int[] scope = {initial};
+        Button reminder = editorButton(reminders[initial]);
+        reminder.setOnClickListener(view -> {
+            choiceAnchor = reminder;
+            choose("Кому напомнить", reminders, scope[0], choice -> {
+                scope[0] = choice;
+                reminder.setText(reminders[choice]);
+            });
+            choiceAnchor = null;
+        });
+        box.addView(reminder);
+        Button clear = editorButton("Убрать срок");
+        clear.setOnClickListener(view -> {
+            due[0] = 0;
+            scope[0] = 0;
+            dueButton.setText("Указать срок");
+            reminder.setText(reminders[0]);
+        });
+        box.addView(clear);
+        android.app.Dialog editor = new android.app.Dialog(this, android.R.style.Theme_Material_Light_NoActionBar);
+        LinearLayout page = column();
+        page.setBackgroundColor(design.background);
+        page.setPadding(dp(18), dp(10), dp(18), dp(18));
+        LinearLayout top = row();
+        ImageView close = iconButton(R.drawable.ic_close, "Закрыть", editor::dismiss);
+        top.addView(close, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        TextView header = text(existing == null ? "Новая заметка" : "Заметка", 21, design.text, true);
+        header.setGravity(Gravity.CENTER);
+        top.addView(header, new LinearLayout.LayoutParams(0, dp(48), 1));
+        top.addView(new View(this), new LinearLayout.LayoutParams(dp(44), dp(44)));
+        page.addView(top);
+        ScrollView form = new ScrollView(this);
+        form.addView(box);
+        page.addView(form, new LinearLayout.LayoutParams(-1, 0, 1));
+        TextView save = smallButton("Сохранить", true, () -> {
+            if(loading[0]){tell("Дождитесь загрузки фото");return;}
+            String value = text.getText().toString().trim();
+            if (value.isEmpty()) { text.setError("Введите текст."); return; }
+            if (scope[0] != 0 && due[0] == 0) { tell("Сначала укажите срок."); return; }
+            boolean alarmChanged = due[0] != originalDue || scope[0] != originalChoice;
+            if (alarmChanged && scope[0] != 0 && due[0] <= System.currentTimeMillis()) {
+                tell("Для напоминания выберите время в будущем.");
+                return;
+            }
+            if (alarmChanged && scope[0] > 1 && partner().isEmpty()) {
+                tell("Сначала пригласите второго участника.");
+                return;
+            }
+            List<NoteItems.Item> items;
+            try {
+                items = NoteItems.parse(checklist.getText().toString(), oldItems, copy);
+            } catch (IllegalArgumentException error) {
+                checklist.setError(error.getMessage());
+                return;
+            }
+            Map<String, Object> fields = new HashMap<>();
+            if (existing == null || !value.equals(Schedule.text(existing, "text"))) fields.put("text", value);
+            String tagText = tag.getText().toString().trim();
+            if (existing == null || !tagText.equals(Schedule.text(existing, "tag"))) fields.put("tag", tagText);
+            if (alarmChanged) {
+                fields.put("dueAt", due[0]);
+                fields.put("reminder", scopes[scope[0]]);
+                fields.put("reminderOwner", scope[0] == 0 ? "" : uid);
+            }
+            if(existing==null || !folder[0].equals(Schedule.text(existing,"folder"))) fields.put("folder",folder[0]);
+            if(existing==null ? !attachment[0].isEmpty() : !initialImage.equals(attachment[0]))fields.put("image",attachment[0]);
+            saveNote(existing, fields, oldItems, items);
+            editor.dismiss();
+            if (alarmChanged && scope[0] != 0) requestNotifications();
+        });
+        LinearLayout.LayoutParams saveSize = new LinearLayout.LayoutParams(-1, dp(54));
+        saveSize.setMargins(dp(14), dp(10), dp(14), 0);
+        page.addView(save, saveSize);
+        editor.setContentView(page);
+        editor.show();
+        editor.getWindow().setLayout(-1, -1);
+        editor.getWindow().setStatusBarColor(design.background);
+        editor.getWindow().setNavigationBarColor(design.background);
+        editor.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        if(widgetPickPhoto){widgetPickPhoto=false;pickPhoto.post(pickPhoto::performClick);}
+    }
+
+    private void saveNote(DocumentSnapshot existing, Map<String, Object> fields,
+                          List<NoteItems.Item> oldItems, List<NoteItems.Item> items) {
+        com.google.android.gms.tasks.Task<Void> write;
+        if (existing == null) {
+            fields.put("author",uid); fields.put("done", false);
+            fields.put("updated", FieldValue.serverTimestamp());
+            Map<String, Object> checklist = new HashMap<>();
+            for (NoteItems.Item item : items) checklist.put(item.id(), item.fields());
+            fields.put("items", checklist);
+            write = roomRef().collection("notes").document().set(fields);
+        } else {
+            List<Object> changed = new ArrayList<>();
+            fields.forEach((key, value) -> {
+                changed.add(FieldPath.of(key));
+                changed.add(value);
+            });
+            Map<String, NoteItems.Item> remaining = new HashMap<>();
+            for (NoteItems.Item old : oldItems) remaining.put(old.id(), old);
+            for (NoteItems.Item item : items) {
+                NoteItems.Item old = remaining.remove(item.id());
+                if (old == null) {
+                    changed.add(FieldPath.of("items", item.id()));
+                    changed.add(item.fields());
+                } else if (old.position() != item.position()) {
+                    changed.add(FieldPath.of("items", item.id(), "position"));
+                    changed.add(item.position());
+                }
+            }
+            for (String removed : remaining.keySet()) {
+                changed.add(FieldPath.of("items", removed));
+                changed.add(FieldValue.delete());
+            }
+            if (changed.isEmpty()) return;
+            write = existing.getReference().update(FieldPath.of("updated"), FieldValue.serverTimestamp(), changed.toArray());
+        }
+        write.addOnFailureListener(error -> tell("Не удалось сохранить заметку."));
+    }
+
+    private void renderSettings() {
+        heading("Настройки");
+        LinearLayout appearance = card(content);
+        addText(appearance, "Оформление", 19, design.text, true);
+        int[] styles={5,1,2,3,4,6};
+        String[] styleNames=new String[styles.length];int activeStyle=0;
+        for(int index=0;index<styles.length;index++){
+            styleNames[index]=Design.NAMES[styles[index]];
+            if(styles[index]==design.style)activeStyle=index;
+        }
+        int styleIndex=activeStyle;
+        setting(appearance,"Стиль",styleNames[styleIndex],()->choose("Стиль",styleNames,styleIndex,
+                selected->changeAppearance("style",styles[selected])));
+        setting(appearance, "Тема", Design.MODES[design.mode], () ->
+                choose("Тема", Design.MODES, design.mode, selected -> changeAppearance("themeMode", selected)));
+        if (design.style != 5) setting(appearance, "Акцент", Design.ACCENTS[design.selectedAccent], () ->
+                choose("Акцент", Design.ACCENTS, design.selectedAccent, selected -> changeAppearance("accent", selected)));
+        LinearLayout audio = card(content);
+        addText(audio, "Будильники на этом телефоне", 19, design.text, true);
+        toggle(audio, "Включить общие будильники", preferences.getBoolean("allowAlarms", false), this::alarmPermission);
+        if (preferences.getBoolean("allowAlarms", false) && !AlarmReceiver.canSchedule(this)) {
+            button(audio, "Разрешить точные будильники", false, () -> alarmPermission(true));
+        }
+        if (Build.VERSION.SDK_INT >= 28) {
+            toggle(audio, "Завершать мобильный звонок перед сигналом",
+                    preferences.getBoolean("endMobileCall", false), enabled -> {
+                preferences.edit().putBoolean("endMobileCall", enabled).apply();
+                if (enabled && checkSelfPermission(Manifest.permission.ANSWER_PHONE_CALLS)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{Manifest.permission.ANSWER_PHONE_CALLS}, 3);
+                }
+            });
+            addText(audio, "Попытка завершить обычный звонок при запуске будильника. Зависит от телефона. Звонки мессенджеров не поддерживаются.",
+                    12, design.muted, false);
+        }
+        setting(audio, "Мелодия", ringtoneTitle(), this::pickRingtone);
+        toggle(audio, "Вибрация", preferences.getBoolean("vibrate", true), enabled ->
+                preferences.edit().putBoolean("vibrate", enabled).apply());
+        int minutes = preferences.getInt("snoozeMinutes", 5);
+        setting(audio, "Отложить звонок", minutes + " мин", () ->
+                choose("На сколько откладывать", new String[]{"5 минут", "10 минут", "15 минут"}, minutes / 5 - 1,
+                        index -> {
+                            preferences.edit().putInt("snoozeMinutes", (index + 1) * 5).apply();
+                            render(false);
+                        }));
+        LinearLayout alerts = card(content);
+        addText(alerts, "Уведомления", 19, design.text, true);
+        toggle(alerts, "Напоминания из заметок", preferences.getBoolean("allowReminders", true), enabled -> {
+            preferences.edit().putBoolean("allowReminders", enabled).apply();
+            LocalAlarms.settingsChanged(this);
+            if (enabled) requestNotifications();
+        });
+        toggle(alerts, "Изменения общих будильников", preferences.getBoolean("changeAlerts", true), enabled -> {
+            preferences.edit().putBoolean("changeAlerts", enabled).apply();
+            if (enabled) requestNotifications();
+        });
+        addText(alerts, "Когда приложение закрыто, Android обновляет данные периодически. Изменение может прийти с задержкой.",
+                12, design.muted, false);
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            button(alerts, "Разрешить уведомления", false, this::requestNotifications);
+        }
+        if(android.os.Build.VERSION.SDK_INT>=34 && !getSystemService(android.app.NotificationManager.class).canUseFullScreenIntent()){
+            button(alerts,"Разрешить экран звонка",false,()->startActivity(new Intent(
+                Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,Uri.parse("package:"+getPackageName()))));
+        }
+        if(room!=null){
+            button(content,"Участники группы",false,this::showMembers);
+            if(members().size()<10)button(content,"Поделиться приглашением",false,this::shareCode);
+            button(content,"Выйти из группы",false,this::leaveGroup);
+        }
+    }
+
+    private void offerAlarmPermissions(){
+        if(!preferences.getBoolean("alarmSetupShown",false)){
+            preferences.edit().putBoolean("alarmSetupShown",true).apply();
+            if(!preferences.getBoolean("allowAlarms",false)||!AlarmReceiver.canSchedule(this))
+                handler.post(()->customPrompt("Разрешить будильники",text("Android попросит доступ к точным будильникам.",15,design.text,false),
+                    "Разрешить",window->{window.dismiss();alarmPermission(true);}));
+        }
+    }
+
+    private void alarmPermission(boolean enabled) {
+        preferences.edit().putBoolean("allowAlarms", enabled).apply();
+        BackgroundSync.start(this);
+        LocalAlarms.settingsChanged(this);
+        if (!enabled) stopService(new Intent(this, AlarmSound.class));
+        if (enabled) {
+            if (Build.VERSION.SDK_INT >= 31 && !AlarmReceiver.canSchedule(this)) {
+                preferences.edit().putBoolean("awaitAlarmPermission",true).apply();
+                startActivity(new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:" + getPackageName())));
+            } else requestNotifications();
+        }
+        render(false);
+    }
+
+    private void requestNotifications() {
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
+        }
+    }
+
+    private void pickRingtone(){
+        RingtoneManager manager=new RingtoneManager(this);manager.setType(RingtoneManager.TYPE_ALARM);
+        List<String> titles=new ArrayList<>();List<Runnable> actions=new ArrayList<>();
+        titles.add("По умолчанию");actions.add(()->selectRingtone(""));
+        try(var tones=manager.getCursor()){
+            while(tones.moveToNext()){
+                Uri uri=manager.getRingtoneUri(tones.getPosition());
+                if(uri==null)continue;
+                titles.add(tones.getString(RingtoneManager.TITLE_COLUMN_INDEX));
+                actions.add(()->selectRingtone(uri.toString()));
+            }
+        }
+        if(choiceAnchor!=null)showPopup(choiceAnchor,titles,actions);else showPopup("Мелодия",titles,actions);
+    }
+
+    private void selectRingtone(String uri){
+        preferences.edit().putString("ringtone",uri).apply();render(false);
+    }
+
+    private Uri ringtone() {
+        String stored = preferences.getString("ringtone", "");
+        return stored.isEmpty() ? RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM) : Uri.parse(stored);
+    }
+
+    private String ringtoneTitle() {
+        if (preferences.getString("ringtone", "").isEmpty()) return "Системная";
+        android.media.Ringtone sound = RingtoneManager.getRingtone(this, ringtone());
+        return sound == null ? "Системная" : sound.getTitle(this);
+    }
+
+    private java.util.function.Consumer<String> notePhotoReceiver;
+    private byte[] pendingGalleryPhoto;
+
+    private void openNotePhoto(String data){
+        android.graphics.Bitmap bitmap=NotePhoto.decode(data,1600);
+        if(bitmap==null){tell("Не удалось открыть фото");return;}
+        android.app.Dialog dialog=new android.app.Dialog(this,android.R.style.Theme_Material_NoActionBar);
+        LinearLayout page=column();page.setBackgroundColor(0xff101010);
+        LinearLayout toolbar=row();toolbar.setPadding(dp(10),dp(8),dp(10),dp(8));
+        toolbar.addView(iconButton(R.drawable.ic_close,"Закрыть фото",dialog::dismiss),new LinearLayout.LayoutParams(dp(44),dp(44)));
+        toolbar.addView(new View(this),new LinearLayout.LayoutParams(0,1,1));
+        toolbar.addView(smallButton("Сохранить в галерею",false,()->saveGalleryPhoto(android.util.Base64.decode(data,android.util.Base64.DEFAULT))));
+        page.addView(toolbar);
+        NotePhoto.Viewer image=new NotePhoto.Viewer(this);image.setImageBitmap(bitmap);
+        image.setContentDescription("Фото. Сведите или разведите пальцы для масштаба");
+        page.addView(image,new LinearLayout.LayoutParams(-1,0,1));
+        dialog.setContentView(page);dialog.show();dialog.getWindow().setLayout(-1,-1);
+    }
+
+    private void saveGalleryPhoto(byte[] bytes){
+        if(Build.VERSION.SDK_INT<29 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)!=PackageManager.PERMISSION_GRANTED){
+            pendingGalleryPhoto=bytes;requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE},8);return;
+        }
+        new Thread(()->{
+            try{NotePhoto.saveToGallery(this,bytes);runOnUiThread(()->tell("Фото сохранено в галерею"));}
+            catch(Exception error){runOnUiThread(()->tell("Не удалось сохранить фото"));}
+        },"note-photo-save").start();
+    }
+
+    @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] values){
+        super.onRequestPermissionsResult(request,permissions,values);
+        if(request==8){
+            byte[] bytes=pendingGalleryPhoto;pendingGalleryPhoto=null;
+            if(bytes!=null&&values.length>0&&values[0]==PackageManager.PERMISSION_GRANTED)saveGalleryPhoto(bytes);
+            else tell("Разрешите запись в галерею");
+        }
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if(request==6){
+            var callback=notePhotoReceiver;notePhotoReceiver=null;
+            if(callback==null)return;
+            if(result!=RESULT_OK||data==null||data.getData()==null){callback.accept(null);return;}
+            Uri uri=data.getData();
+            new Thread(()->{
+                try{
+                    String image=NotePhoto.encode(this,uri);
+                    runOnUiThread(()->callback.accept(image));
+                }catch(Exception error){runOnUiThread(()->{callback.accept(null);tell("Не удалось открыть фото");});}
+            },"note-photo-import").start();
+            return;
+        }
+        if(request==5){
+            var callback=photoReceiver;photoReceiver=null;
+            if(result==RESULT_OK&&data!=null&&data.getData()!=null&&callback!=null){
+                try{callback.accept(encodePhoto(data.getData()));}
+                catch(java.io.IOException|RuntimeException error){tell("Не удалось открыть фотографию");}
+            }
+            return;
+        }
+
+        if (request == 2 && result == RESULT_OK && data != null) {
+            Uri selected = data.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI);
+            preferences.edit().putString("ringtone", selected == null || RingtoneManager.isDefault(selected) ? "" : selected.toString()).apply();
+            render(false);
+        }
+    }
+
+    private void changeAppearance(String key, int value) {
+        preferences.edit().putInt(key, value).apply();
+        TodayWidget.updateAll(this);
+        render(false);
+    }
+
+    private void choose(String title, String[] choices, int checked, IntConsumer action) {
+        List<String> labels = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+        for (int i = 0; i < choices.length; i++) {
+            final int index = i;
+            labels.add((i == checked ? "✓  " : "     ") + choices[i]);
+            actions.add(() -> action.accept(index));
+        }
+        if (choiceAnchor != null) showPopup(choiceAnchor, labels, actions);
+        else showPopup(title, labels, actions);
+    }
+
+    private void showPopup(View anchor, List<String> labels, List<Runnable> actions) {
+        LinearLayout panel = column();
+        panel.setPadding(dp(6), dp(6), dp(6), dp(6));
+        panel.setBackground(shape(design.surface, 16, design.soft));
+        int width = Math.min(Math.max(anchor.getWidth(), dp(220)), dp(280));
+        ScrollView options=new ScrollView(this); options.addView(panel);
+        PopupWindow popup = new PopupWindow(options, width, -2, true);
+        popup.setHeight(Math.min(dp(12+50*labels.size()),popup.getMaxAvailableHeight(anchor)-dp(4)));
+        popup.setBackgroundDrawable(shape(design.surface, 16, design.soft));
+        popup.setOutsideTouchable(true);
+        popup.setElevation(dp(12));
+        for (int i = 0; i < labels.size(); i++) {
+            Runnable action = actions.get(i);
+            TextView option = text(labels.get(i), 15, design.text, false);
+            option.setPadding(dp(16), 0, dp(12), 0);
+            option.setGravity(Gravity.CENTER_VERTICAL);
+            option.setMinHeight(dp(50));
+            option.setBackground(ripple(design.surface, 10));
+            option.setOnClickListener(view -> { popup.dismiss(); action.run(); });
+            panel.addView(option);
+        }
+        popup.showAsDropDown(anchor, Math.max(0, anchor.getWidth() - width), dp(4));
+    }
+
+    private void showPopup(String title, List<String> labels, List<Runnable> actions) {
+        android.app.Dialog sheet = new android.app.Dialog(this, android.R.style.Theme_Material_Light_NoActionBar);
+        LinearLayout panel = column();
+        panel.setPadding(dp(20), dp(16), dp(20), dp(24));
+        panel.setBackgroundColor(design.background);
+        addText(panel, title, 20, design.text, true);
+        for (int i = 0; i < labels.size(); i++) {
+            Runnable action = actions.get(i);
+            TextView option = text(labels.get(i), 16, design.text, false);
+            option.setPadding(dp(14), 0, dp(14), 0);
+            option.setGravity(Gravity.CENTER_VERTICAL);
+            option.setMinHeight(dp(56));
+            option.setBackground(ripple(design.surface, 12));
+            option.setOnClickListener(view -> { sheet.dismiss(); action.run(); });
+            panel.addView(option);
+        }
+        sheet.setContentView(panel);
+        sheet.show();
+        sheet.getWindow().setLayout(-1, -2);
+        sheet.getWindow().setNavigationBarColor(design.background);
+    }
+
+    private void confirm(String message, Runnable action) {
+        android.app.Dialog sheet = new android.app.Dialog(this, android.R.style.Theme_Material_Light_NoActionBar);
+        LinearLayout panel = column();
+        panel.setPadding(dp(22), dp(20), dp(22), dp(22));
+        panel.setBackgroundColor(design.background);
+        addText(panel, message, 18, design.text, true);
+        button(panel, "Отмена", false, sheet::dismiss);
+        button(panel, "Удалить", true, () -> { sheet.dismiss(); action.run(); });
+        sheet.setContentView(panel);
+        sheet.show();
+        sheet.getWindow().setLayout(-1, -2);
+        sheet.getWindow().setNavigationBarColor(design.background);
+    }
+
+    private void pickDateTime(long time, ZoneId zone, LongConsumer save) {
+        ZonedDateTime selected = Instant.ofEpochMilli(time).atZone(zone);
+        LocalDate[] date = {selected.toLocalDate()};
+        android.app.Dialog picker = new android.app.Dialog(this,
+                android.R.style.Theme_Material_Light_NoActionBar);
+        LinearLayout page = column();
+        page.setPadding(dp(22), dp(24), dp(22), dp(24));
+        page.setBackgroundColor(design.background);
+        LinearLayout bar = row();
+        bar.addView(smallButton("Отмена", false, picker::dismiss));
+        TextView heading = text("Время будильника", 20, design.text, true);
+        heading.setGravity(Gravity.CENTER);
+        bar.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+        page.addView(bar);
+        LinearLayout wheels = row();
+        wheels.setGravity(Gravity.CENTER);
+        android.widget.NumberPicker hours = wheel(23, selected.getHour());
+        android.widget.NumberPicker minutes = wheel(59, selected.getMinute());
+        wheels.addView(hours, new LinearLayout.LayoutParams(dp(110), dp(260)));
+        TextView colon = text(":", 36, design.text, false);
+        wheels.addView(colon);
+        wheels.addView(minutes, new LinearLayout.LayoutParams(dp(110), dp(260)));
+        page.addView(wheels, new LinearLayout.LayoutParams(-1, dp(300)));
+        TextView countdown = text("", 15, design.muted, false);
+        countdown.setGravity(Gravity.CENTER);
+        page.addView(countdown);
+        Runnable update = () -> {
+            long value = date[0].atTime(hours.getValue(), minutes.getValue()).atZone(zone).toInstant().toEpochMilli();
+            long remaining = (value - System.currentTimeMillis()) / 60000;
+            countdown.setText(remaining > 0 ? "Через " + remaining / 60 + " ч " + remaining % 60 + " мин" : "Выберите будущее время");
+        };
+        hours.setOnValueChangedListener((view, old, value) -> update.run());
+        minutes.setOnValueChangedListener((view, old, value) -> update.run());
+        TextView day = smallButton(date[0].format(DateTimeFormatter.ofPattern("d MMMM", RU)), false, () ->
+                chooseAlarmDate(date[0], picked -> {
+                    date[0] = picked;
+                    update.run();
+                    ((TextView) page.getChildAt(3)).setText(picked.format(DateTimeFormatter.ofPattern("d MMMM", RU)));
+                }));
+        page.addView(day);
+        button(page, "Готово", true, () -> {
+            save.accept(date[0].atTime(hours.getValue(), minutes.getValue()).atZone(zone).toInstant().toEpochMilli());
+            picker.dismiss();
+        });
+        update.run();
+        picker.setContentView(page);
+        picker.show();
+        picker.getWindow().setLayout(-1, -1);
+        picker.getWindow().setStatusBarColor(design.background);
+        picker.getWindow().setNavigationBarColor(design.background);
+    }
+
+    private android.widget.NumberPicker wheel(int maximum, int initial) {
+        android.widget.NumberPicker wheel = new android.widget.NumberPicker(dialogContext());
+        wheel.setMinValue(0);
+        wheel.setMaxValue(maximum);
+        wheel.setValue(initial);
+        wheel.setWrapSelectorWheel(true);
+        wheel.setFormatter(value -> String.format(RU, "%02d", value));
+        wheel.setDescendantFocusability(android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        if (Build.VERSION.SDK_INT >= 29) {
+            wheel.setTextColor(design.text);
+            wheel.setTextSize(dp(32));
+            wheel.setSelectionDividerHeight(0);
+        }
+        return wheel;
+    }
+
+    private static boolean flag(DocumentSnapshot document, String field) {
+        return Boolean.TRUE.equals(document.getBoolean(field));
+    }
+
+    private static String remaining(long time){
+        long minutes=Math.max(1,(time-System.currentTimeMillis()+59999)/60000);
+        long days=minutes/1440,hours=minutes/60%24;
+        if(days>0)return "Через "+days+" д"+(hours>0?" "+hours+" ч":"");
+        if(hours>0)return "Через "+hours+" ч"+(minutes%60>0?" "+minutes%60+" мин":"");
+        return "Через "+minutes+" мин";
+    }
+
+    private static String dayNames(int mask) {
+        if (mask == 127) return "каждый день";
+        if (mask == 31) return "будни";
+        List<String> labels = new ArrayList<>();
+        for (int i = 0; i < 7; i++) if ((mask & (1 << i)) != 0) labels.add(Schedule.DAYS[i]);
+        return String.join(", ", labels);
+    }
+
+    private static String format(long time, String pattern) { return format(time, pattern, ZoneId.systemDefault()); }
+
+    private static String format(long time, String pattern, ZoneId zone) {
+        return DateTimeFormatter.ofPattern(pattern, RU).withZone(zone).format(Instant.ofEpochMilli(time));
+    }
+
+    private static String capitalize(String value) {
+        return value.isEmpty() ? value : value.substring(0, 1).toUpperCase(RU) + value.substring(1);
+    }
+
+    private void heading(String value) {
+        TextView title = addText(content, value, 42, design.text, false);
+        title.setTypeface(design.title);
+        title.setLetterSpacing(-.055f);
+    }
+
+    private void section(String title, String action, Runnable callback) {
+        LinearLayout row = row();
+        row.setPadding(0, dp(12), 0, 0);
+        TextView label = text(title, 20, design.text, true);
+        if (design.style == 3) label.setTypeface(design.title);
+        row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+        if (callback != null) {
+            TextView add = smallButton(action, false, callback);
+            add.setContentDescription("Добавить заметку");
+            add.setBackground(ripple(design.surface,30));
+            row.addView(add,new LinearLayout.LayoutParams(dp(44),dp(44)));
+        }
+        content.addView(row);
+    }
+
+    private void addStatus(LinearLayout target, String value, boolean good) {
+        TextView label = text(value, 11, good ? design.ok : design.accent, true);
+        label.setPadding(dp(8), dp(4), dp(8), dp(4));
+        label.setBackground(shape(good ? design.okBackground : design.soft, 32, 0));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2);
+        params.topMargin = dp(5);
+        target.addView(label, params);
+    }
+
+    private void setting(LinearLayout target, String title, String value, Runnable action) {
+        LinearLayout row = row();
+        row.setMinimumHeight(dp(46));
+        row.setBackground(ripple(design.surface, design.radius / 2));
+        row.setOnClickListener(view -> { choiceAnchor = row; action.run(); choiceAnchor = null; });
+        row.setFocusable(true);
+        row.addView(text(title, 15, design.text, false), new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(text(value + "  ▾", 13, design.accent, true));
+        target.addView(row);
+    }
+
+    private void toggle(LinearLayout target, String title, boolean enabled, java.util.function.Consumer<Boolean> action) {
+        Switch control = new Switch(this);
+        control.setText(title);
+        control.setTextColor(design.text);
+        control.setMinHeight(dp(46));
+        control.setSwitchPadding(dp(12));
+        control.setThumbTintList(ColorStateList.valueOf(design.surface));
+        control.setTrackTintList(new ColorStateList(new int[][]{new int[]{android.R.attr.state_checked}, new int[0]},
+                new int[]{design.accent, design.muted}));
+        control.setChecked(enabled);
+        control.setOnCheckedChangeListener((view, checked) -> action.accept(checked));
+        target.addView(control);
+    }
+
+    private LinearLayout column() {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        return column;
+    }
+
+    private LinearLayout row() {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        return row;
+    }
+
+    private LinearLayout card(LinearLayout parent) {
+        LinearLayout panel = column();
+        panel.setPadding(dp(13), dp(9), dp(13), dp(10));
+        panel.setBackground(shape(design.surface, design.radius, design.line));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(8);
+        parent.addView(panel, params);
+        return panel;
+    }
+
+    private TextView text(String value, int size, int color, boolean bold) {
+        TextView text = new TextView(this);
+        text.setText(value);
+        text.setTextSize(size);
+        text.setTextColor(color);
+        text.setPadding(0, dp(2), 0, dp(2));
+        text.setTypeface(bold ? design.bold() : design.body);
+        return text;
+    }
+
+    private TextView addText(LinearLayout target, String value, int size, int color, boolean bold) {
+        TextView label = text(value, size, color, bold);
+        target.addView(label, new LinearLayout.LayoutParams(-2, -2));
+        return label;
+    }
+
+    private TextView smallButton(String value, boolean primary, Runnable action) {
+        TextView button = text(value, 13, primary ? design.surface : design.accent, true);
+        button.setPadding(dp(10), 0, dp(10), 0);
+        button.setMinimumHeight(dp(44));
+        button.setGravity(Gravity.CENTER);
+        button.setBackground(ripple(primary ? design.accent : design.soft, Math.max(7, design.radius / 2)));
+        android.animation.StateListAnimator press=new android.animation.StateListAnimator();
+        press.addState(new int[]{android.R.attr.state_pressed},android.animation.ObjectAnimator.ofFloat(button,"scaleX",0.96f).setDuration(90));
+        press.addState(new int[]{},android.animation.ObjectAnimator.ofFloat(button,"scaleX",1f).setDuration(120));
+        button.setStateListAnimator(press);
+        button.setFocusable(true);
+        button.setOnClickListener(view -> action.run());
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2);
+        params.topMargin = dp(5);
+        params.setMarginEnd(dp(4));
+        button.setLayoutParams(params);
+        return button;
+    }
+
+    private ImageView iconButton(int icon, String description, Runnable action) {
+        ImageView button = new ImageView(this);
+        button.setImageResource(icon);
+        button.setImageTintList(ColorStateList.valueOf(design.accent));
+        button.setPadding(dp(11), dp(11), dp(11), dp(11));
+        button.setBackground(ripple(design.soft, 14));
+        button.setContentDescription(description);
+        button.setOnClickListener(view -> action.run());
+        return button;
+    }
+
+    private void button(LinearLayout target, String title, boolean primary, Runnable action) {
+        TextView view = smallButton(title, primary, action);
+        view.getLayoutParams().width = -1;
+        int icon = title.startsWith("Отложить") ? R.drawable.ic_snooze
+                : title.equals("Выключить звук") ? R.drawable.ic_stop : 0;
+        if (icon != 0) {
+            android.graphics.drawable.Drawable image = getDrawable(icon);
+            if (image != null) {
+                image.setBounds(0, 0, dp(20), dp(20));
+                image.setTint(primary ? design.surface : design.accent);
+                view.setCompoundDrawables(image, null, null, null);
+                view.setCompoundDrawablePadding(dp(10));
+            }
+        }
+        target.addView(view);
+    }
+
+    private GradientDrawable shape(int color, int radius, int border) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(color);
+        drawable.setCornerRadius(dp(radius));
+        if (border != 0) drawable.setStroke(dp(1), border);
+        return drawable;
+    }
+
+    private RippleDrawable ripple(int color, int radius) {
+        return new RippleDrawable(ColorStateList.valueOf(design.dark ? 0x28ffffff : 0x22000000),
+                shape(color, radius, 0), null);
+    }
+
+    private Context dialogContext() {
+        return new ContextThemeWrapper(this, design.dark
+                ? android.R.style.Theme_Material_Dialog_Alert : android.R.style.Theme_Material_Light_Dialog_Alert);
+    }
+
+
+
+    private LinearLayout fields(View... views) {
+        LinearLayout box = column();
+        box.setPadding(dp(20), dp(5), dp(20), dp(8));
+        for (View view : views) box.addView(view);
+        return box;
+    }
+
+    private EditText input(String hint, int max, int lines) {
+        EditText input = new EditText(dialogContext());
+        input.setHint(hint);
+        input.setTextColor(design.text);
+        input.setHintTextColor(design.muted);
+        input.setTextSize(16);
+        input.setPadding(dp(16), dp(13), dp(16), dp(13));
+        input.setBackground(ripple(design.surface, 14));
+        input.setMinHeight(dp(lines == 1 ? 54 : 80));
+        LinearLayout.LayoutParams inputSpace = new LinearLayout.LayoutParams(-1, -2);
+        inputSpace.topMargin = dp(10);
+        input.setLayoutParams(inputSpace);
+        input.setSingleLine(lines == 1);
+        if (lines > 1) {
+            input.setMinLines(lines);
+            input.setMaxLines(5);
+        }
+        input.setGravity((lines == 1 ? Gravity.CENTER_VERTICAL : Gravity.TOP) | Gravity.START);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(max)});
+        return input;
+    }
+
+    private Button editorButton(String label) {
+        Button button = new Button(dialogContext());
+        button.setText(label);
+        button.setAllCaps(false);
+        button.setTextColor(design.text);
+        button.setTextSize(15);
+        button.setBackground(ripple(design.surface, 14));
+        button.setMinHeight(dp(52));
+        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(-1, dp(52));
+        size.topMargin = dp(10);
+        button.setLayoutParams(size);
+        return button;
+    }
+
+    private CheckBox checkbox(String label, boolean enabled) {
+        CheckBox button = new CheckBox(dialogContext());
+        button.setText(label);
+        button.setTextSize(13);
+        button.setChecked(enabled);
+        button.setMinHeight(dp(44));
+        button.setTextColor(design.text);
+        button.setButtonTintList(ColorStateList.valueOf(design.accent));
+        return button;
+    }
+
+    private void fail(String message) {
+        busy = false;
+        issue = message;
+        render(false);
+    }
+
+    private void tell(String message) { Toast.makeText(this, message, Toast.LENGTH_SHORT).show(); }
+    private int dp(float value) { return Math.round(value * getResources().getDisplayMetrics().density); }
+
+    private final class CalendarDial extends View {
+        private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final java.util.Calendar time=java.util.Calendar.getInstance();
+        CalendarDial(long at){super(MainActivity.this);time.setTimeInMillis(at);setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);}
+        @Override protected void onDraw(Canvas canvas){
+            float r=Math.min(getWidth(),getHeight())*.46f;canvas.translate(getWidth()/2f,getHeight()/2f);
+            paint.setColor(design.heroText);paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(dp(1));paint.setAlpha(100);
+            canvas.drawCircle(0,0,r,paint);
+            for(int i=0;i<60;i++){canvas.drawLine(0,-r*.92f,0,-r*(i%5==0?.76f:.86f),paint);canvas.rotate(6);}
+            int minute=time.get(java.util.Calendar.MINUTE);paint.setAlpha(255);
+            canvas.save();canvas.rotate(time.get(java.util.Calendar.HOUR)*30+minute*.5f);
+            paint.setStrokeWidth(dp(2));canvas.drawLine(0,0,0,-r*.49f,paint);canvas.restore();
+            canvas.rotate(minute*6);canvas.drawLine(0,0,0,-r*.72f,paint);
+        }
+    }
+}

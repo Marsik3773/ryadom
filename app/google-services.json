@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "767791058930",
+    "project_id": "together-alarm-261117",
+    "storage_bucket": "together-alarm-261117.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:767791058930:android:a384bafe8ff87fdd6b256b",
+        "android_client_info": {
+          "package_name": "dev.ryadom.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBKa95PLdECpQPax6u4XWOXRWMu2y70McU"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
