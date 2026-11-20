@@ -7,6 +7,7 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import org.json.JSONException;
@@ -47,6 +48,18 @@ record Schedule(String id, String title, long at, int days, String zone, long sk
     ZoneId timeZone() {
         try { return ZoneId.of(zone); }
         catch (java.time.DateTimeException error) { return ZoneId.systemDefault(); }
+    }
+
+    static String utcOffset(long time, String zone) {
+        try {
+            int seconds = ZoneId.of(zone).getRules().getOffset(Instant.ofEpochMilli(time)).getTotalSeconds();
+            int hours = Math.abs(seconds) / 3600;
+            int minutes = Math.abs(seconds) / 60 % 60;
+            String suffix = minutes == 0 ? "" : String.format(Locale.ROOT, ":%02d", minutes);
+            return (seconds < 0 ? "UTC-" : "UTC+") + hours + suffix;
+        } catch (java.time.DateTimeException error) {
+            return "—";
+        }
     }
 
     boolean ringsFor(String uid) {

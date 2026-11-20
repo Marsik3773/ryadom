@@ -70,6 +70,7 @@ public final class RoomSync extends Worker {
         if (roomId.isEmpty() || user == null) return;
         String uid = user.getUid();
         DocumentReference reference = FirebaseFirestore.getInstance().collection("rooms").document(roomId);
+        long sharedRevision = LocalAlarms.sharedRevision();
         long now = System.currentTimeMillis();
         Task<DocumentSnapshot> roomTask = reference.get(Source.SERVER);
         Task<QuerySnapshot> schedulesTask = reference.collection("schedules").get(Source.SERVER);
@@ -88,19 +89,24 @@ public final class RoomSync extends Worker {
         for (DocumentSnapshot item : schedulesTask.getResult()) {
             Schedule alarm = Schedule.from(item);
             groupSchedules.add(alarm);
-            if ("other".equals(alarm.target()) ? uid.equals(firstOther(room,alarm.author())) : alarm.ringsFor(uid)) schedules.add(alarm);
+            if (ringsFor(room, alarm, uid)) schedules.add(alarm);
         }
         for (DocumentSnapshot item : dueTask.getResult()) {
             Schedule reminder = Schedule.reminder(item, uid);
             if (reminder != null && (!"other".equals(Schedule.text(item,"reminder")) || uid.equals(firstOther(room,Schedule.text(item,"reminderOwner"))))) schedules.add(reminder);
         }
-        Map<String, LocalAlarms.Entry> installed = LocalAlarms.replace(context, schedules);
+        Map<String, LocalAlarms.Entry> installed = LocalAlarms.replaceIfCurrent(context, roomId, sharedRevision, schedules);
+        if (installed == null) return;
         storeWidget(context, dueTask.getResult(), pinnedTask.getResult(), uid, now);
         notifyChanges(context, schedules, uid, roomId);
         confirm(reference, uid, installed, legacy);
         try{WidgetData.refresh(context,reference,room,groupSchedules);}
         catch(Exception error){Log.w("Ryadom","Could not refresh widgets",error);}
         TodayWidget.updateAll(context);
+    }
+
+    static boolean ringsFor(DocumentSnapshot room, Schedule alarm, String uid) {
+        return "other".equals(alarm.target()) ? uid.equals(firstOther(room, alarm.author())) : alarm.ringsFor(uid);
     }
 
     private static String firstOther(DocumentSnapshot room,String owner){
