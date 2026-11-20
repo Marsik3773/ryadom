@@ -38,6 +38,18 @@ public final class ScheduleTest {
         assertEquals(0, alarm.next(1000));
     }
 
+    @Test public void formatsParticipantOffsetsForTheAlarmDate() {
+        long winter = millis("2026-01-15T07:30:00Z");
+        long summer = millis("2026-07-15T07:30:00Z");
+        assertEquals("UTC+3", Schedule.utcOffset(winter, "Europe/Moscow"));
+        assertEquals("UTC+5:45", Schedule.utcOffset(winter, "Asia/Kathmandu"));
+        assertEquals("UTC-3:30", Schedule.utcOffset(winter, "America/St_Johns"));
+        assertEquals("UTC+1", Schedule.utcOffset(winter, "Europe/Berlin"));
+        assertEquals("UTC+2", Schedule.utcOffset(summer, "Europe/Berlin"));
+        assertEquals("UTC+0", Schedule.utcOffset(winter, "UTC"));
+        assertEquals("—", Schedule.utcOffset(winter, ""));
+    }
+
     @Test public void reusingTimeSelectsTheNextDateInsteadOfTheOldDate() {
         ZonedDateTime now=ZonedDateTime.parse("2026-11-19T18:00:00+05:00[Asia/Yekaterinburg]");
         assertEquals(now.toLocalDate(),Schedule.upcomingAt(now,java.time.LocalTime.of(19,0)).toLocalDate());

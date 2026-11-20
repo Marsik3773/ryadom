@@ -11,6 +11,9 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -19,6 +22,8 @@ final class LocalAlarms {
     private static final String DEFINITIONS = "schedule_definitions";
     private static final String SNOOZED = "snoozed_schedules";
     private static final long RING_GRACE = 120_000;
+    private static final Executor sharedUpdates = Executors.newSingleThreadExecutor();
+    private static final AtomicLong sharedRevision = new AtomicLong();
 
     record Entry(Schedule schedule, long time) {
         JSONObject json() throws JSONException { return schedule.json().put("time", time); }
@@ -35,11 +40,47 @@ final class LocalAlarms {
     }
 
     static synchronized Map<String, Entry> replace(Context context, Collection<Schedule> schedules) {
+        sharedRevision.incrementAndGet();
+        return replaceAll(context, schedules);
+    }
+
+    private static Map<String, Entry> replaceAll(Context context, Collection<Schedule> schedules) {
         Map<String, Entry> definitions = new LinkedHashMap<>();
         for (Schedule schedule : schedules) definitions.put(schedule.id(), new Entry(schedule, 0));
         store(context, DEFINITIONS, definitions);
         cancelOldVersion(context);
         return refresh(context, definitions, false);
+    }
+
+    static long sharedRevision() {
+        return sharedRevision.get();
+    }
+
+    static synchronized Map<String, Entry> replaceIfCurrent(Context context, String room, long revision,
+            Collection<Schedule> schedules) {
+        if (revision != sharedRevision.get() || !room.equals(AlarmReceiver.preferences(context).getString("room", ""))) {
+            return null;
+        }
+        return replaceAll(context, schedules);
+    }
+
+    static void updateShared(Context context, String room, Collection<Schedule> schedules) {
+        long revision = sharedRevision.incrementAndGet();
+        Context app = context.getApplicationContext();
+        sharedUpdates.execute(() -> applyShared(app, room, revision, schedules));
+    }
+
+    private static synchronized void applyShared(Context context, String room, long revision,
+            Collection<Schedule> schedules) {
+        if (revision != sharedRevision.get() || !room.equals(AlarmReceiver.preferences(context).getString("room", ""))) return;
+        Map<String, Entry> previous = read(context, DEFINITIONS);
+        Map<String, Entry> definitions = new HashMap<>(previous);
+        definitions.values().removeIf(entry -> !entry.schedule().reminder());
+        for (Schedule schedule : schedules) definitions.put(schedule.id(), new Entry(schedule, 0));
+        if (definitions.equals(previous)) return;
+        store(context, DEFINITIONS, definitions);
+        cancelOldVersion(context);
+        refresh(context, definitions, false);
     }
 
     static synchronized void restore(Context context) {

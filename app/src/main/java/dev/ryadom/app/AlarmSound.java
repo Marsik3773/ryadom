@@ -109,6 +109,12 @@ public final class AlarmSound extends Service {
 
     static boolean ringing() { return !ACTIVE.isEmpty(); }
 
+    static void stopAlarm(android.content.Context context, String id) {
+        if (ACTIVE.remove(id) != null && ACTIVE.isEmpty()) {
+            context.stopService(new Intent(context, AlarmSound.class));
+        }
+    }
+
     static void dismiss(android.content.Context context) {
         LocalAlarms.dismiss(context,new LinkedHashMap<>(ACTIVE));
         context.stopService(new Intent(context,AlarmSound.class));
