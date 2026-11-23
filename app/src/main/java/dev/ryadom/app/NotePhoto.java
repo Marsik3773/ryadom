@@ -8,6 +8,8 @@ import android.graphics.Matrix;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.util.LruCache;
@@ -18,9 +20,14 @@ import android.widget.ImageView;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 
 final class NotePhoto {
     private static final int MAX_ENCODED = 500_000;
+    private static final Executor thumbnailWorker = Executors.newSingleThreadExecutor();
+    private static final Handler main = new Handler(Looper.getMainLooper());
     private static final LruCache<String, Bitmap> THUMBNAILS = new LruCache<>(8_000_000) {
         @Override protected int sizeOf(String key, Bitmap bitmap) {
             return key.length() * 2 + bitmap.getByteCount();
@@ -69,6 +76,25 @@ final class NotePhoto {
         Bitmap bitmap = decode(data, 500);
         if (bitmap != null) THUMBNAILS.put(data, bitmap);
         return bitmap;
+    }
+
+    static void loadThumbnail(String data, ImageView view) {
+        Bitmap cached = THUMBNAILS.get(data);
+        if (cached != null) {
+            view.setImageBitmap(cached);
+            return;
+        }
+        WeakReference<ImageView> target = new WeakReference<>(view);
+        thumbnailWorker.execute(() -> {
+            if (target.get() == null) return;
+            Bitmap bitmap = thumbnail(data);
+            main.post(() -> {
+                ImageView image = target.get();
+                if (image == null || image.getParent() == null) return;
+                if (bitmap != null) image.setImageBitmap(bitmap);
+                else image.setVisibility(ImageView.GONE);
+            });
+        });
     }
 
     static Bitmap decode(String data, int limit) {

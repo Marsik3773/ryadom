@@ -42,16 +42,28 @@ public final class AlarmReceiver extends BroadcastReceiver {
     @Override public void onReceive(Context context, Intent intent) {
         String action = intent.getAction();
         if (STOP.equals(action) || SNOOZE.equals(action)) {
-            if (SNOOZE.equals(action)) AlarmSound.defer(context);
-            else AlarmSound.dismiss(context);
+            PendingResult pending = goAsync();
+            AlarmSound.finishRinging(context, SNOOZE.equals(action), pending::finish);
         } else if (RING.equals(action) || SNOOZE_RING.equals(action)) {
-            LocalAlarms.fire(context, intent);
+            inBackground(() -> LocalAlarms.fire(context, intent));
         } else if (Intent.ACTION_BOOT_COMPLETED.equals(action) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)
                 || AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED.equals(action)
                 || Intent.ACTION_TIME_CHANGED.equals(action)) {
-            LocalAlarms.restore(context);
-            if(Intent.ACTION_BOOT_COMPLETED.equals(action)||Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) BackgroundSync.start(context);
-            RoomSync.enqueue(context);
+            inBackground(() -> {
+                LocalAlarms.restore(context);
+                if (Intent.ACTION_BOOT_COMPLETED.equals(action) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
+                    BackgroundSync.start(context);
+                }
+                RoomSync.enqueue(context);
+            });
         }
+    }
+
+    private void inBackground(Runnable action) {
+        PendingResult pending = goAsync();
+        LocalAlarms.runCallback(() -> {
+            try { action.run(); }
+            finally { pending.finish(); }
+        });
     }
 }
