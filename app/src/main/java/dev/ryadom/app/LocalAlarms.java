@@ -9,8 +9,11 @@ import android.util.Log;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
@@ -23,7 +26,11 @@ final class LocalAlarms {
     private static final String SNOOZED = "snoozed_schedules";
     private static final long RING_GRACE = 120_000;
     private static final Executor sharedUpdates = Executors.newSingleThreadExecutor();
+    private static final Executor alarmCallbacks = Executors.newSingleThreadExecutor();
     private static final AtomicLong sharedRevision = new AtomicLong();
+    private static final Map<String, PendingChange> pendingChanges = new ConcurrentHashMap<>();
+
+    private record PendingChange(String room, String version, long revision) {}
 
     record Entry(Schedule schedule, long time) {
         JSONObject json() throws JSONException { return schedule.json().put("time", time); }
@@ -39,17 +46,26 @@ final class LocalAlarms {
                 .filter(entry -> entry.time > 0).min(Comparator.comparingLong(Entry::time)).orElse(null);
     }
 
-    static synchronized Map<String, Entry> replace(Context context, Collection<Schedule> schedules) {
-        sharedRevision.incrementAndGet();
-        return replaceAll(context, schedules);
+    static void clear(Context context) {
+        Context app = context.getApplicationContext();
+        String room = AlarmReceiver.preferences(app).getString("room", "");
+        long revision = sharedRevision.incrementAndGet();
+        sharedUpdates.execute(() -> {
+            if (replaceIfCurrent(app, room, revision, java.util.Collections.emptyList()) != null) {
+                runCallback(() -> TodayWidget.updateAll(app));
+            }
+        });
+    }
+
+    static void runCallback(Runnable callback) {
+        alarmCallbacks.execute(callback);
     }
 
     private static Map<String, Entry> replaceAll(Context context, Collection<Schedule> schedules) {
         Map<String, Entry> definitions = new LinkedHashMap<>();
         for (Schedule schedule : schedules) definitions.put(schedule.id(), new Entry(schedule, 0));
-        store(context, DEFINITIONS, definitions);
         cancelOldVersion(context);
-        return refresh(context, definitions, false);
+        return refresh(context, definitions, false, null, true);
     }
 
     static long sharedRevision() {
@@ -65,22 +81,51 @@ final class LocalAlarms {
     }
 
     static void updateShared(Context context, String room, Collection<Schedule> schedules) {
-        long revision = sharedRevision.incrementAndGet();
+        sharedRevision.incrementAndGet();
         Context app = context.getApplicationContext();
-        sharedUpdates.execute(() -> applyShared(app, room, revision, schedules));
+        sharedUpdates.execute(() -> applyShared(app, room, schedules));
     }
 
-    private static synchronized void applyShared(Context context, String room, long revision,
-            Collection<Schedule> schedules) {
-        if (revision != sharedRevision.get() || !room.equals(AlarmReceiver.preferences(context).getString("room", ""))) return;
+    static void changeShared(Context context, String room, String previousId, Schedule schedule) {
+        long revision = sharedRevision.incrementAndGet();
+        PendingChange pending = new PendingChange(room,
+                schedule != null && schedule.enabled() ? schedule.version() : null, revision);
+        pendingChanges.put(previousId, pending);
+        if (schedule != null) pendingChanges.put(schedule.id(), pending);
+        Context app = context.getApplicationContext();
+        sharedUpdates.execute(() -> {
+            try {
+                applyChange(app, room, previousId, schedule);
+            } finally {
+                pendingChanges.remove(previousId, pending);
+                if (schedule != null) pendingChanges.remove(schedule.id(), pending);
+            }
+        });
+    }
+
+    private static synchronized void applyChange(Context context, String room, String previousId, Schedule schedule) {
+        if (!room.equals(AlarmReceiver.preferences(context).getString("room", ""))) return;
+        Map<String, Entry> definitions = read(context, DEFINITIONS);
+        Set<String> changed = new HashSet<>();
+        changed.add(previousId);
+        definitions.remove(previousId);
+        if (schedule != null) {
+            changed.add(schedule.id());
+            definitions.put(schedule.id(), new Entry(schedule, 0));
+        }
+        if (Schedule.LEGACY.equals(previousId)) cancelOldVersion(context);
+        refresh(context, definitions, false, changed, true);
+    }
+
+    private static synchronized void applyShared(Context context, String room, Collection<Schedule> schedules) {
+        if (!room.equals(AlarmReceiver.preferences(context).getString("room", ""))) return;
         Map<String, Entry> previous = read(context, DEFINITIONS);
         Map<String, Entry> definitions = new HashMap<>(previous);
         definitions.values().removeIf(entry -> !entry.schedule().reminder());
         for (Schedule schedule : schedules) definitions.put(schedule.id(), new Entry(schedule, 0));
         if (definitions.equals(previous)) return;
-        store(context, DEFINITIONS, definitions);
         cancelOldVersion(context);
-        refresh(context, definitions, false);
+        refresh(context, definitions, false, null, true);
     }
 
     static synchronized void restore(Context context) {
@@ -96,7 +141,18 @@ final class LocalAlarms {
         refresh(context, definitions, true);
     }
 
-    static synchronized void settingsChanged(Context context) {
+    static void settingsChanged(Context context) {
+        Context app = context.getApplicationContext();
+        sharedUpdates.execute(() -> {
+            refreshSettings(app);
+            runCallback(() -> {
+                TodayWidget.updateAll(app);
+                RoomSync.enqueue(app);
+            });
+        });
+    }
+
+    private static synchronized void refreshSettings(Context context) {
         Map<String, Entry> definitions = read(context, DEFINITIONS);
         if (definitions.isEmpty()) {
             Entry old = legacy(context);
@@ -107,20 +163,26 @@ final class LocalAlarms {
             }
         }
         refresh(context, definitions, false);
-        TodayWidget.updateAll(context);
-        RoomSync.enqueue(context);
     }
 
     private static Map<String, Entry> refresh(Context context, Map<String, Entry> definitions, boolean force) {
+        return refresh(context, definitions, force, null, false);
+    }
+
+    private static Map<String, Entry> refresh(Context context, Map<String, Entry> definitions, boolean force,
+            Set<String> changed, boolean saveDefinitions) {
         Map<String, Entry> old = read(context, INSTALLED);
-        Map<String, Entry> next = new LinkedHashMap<>();
+        Map<String, Entry> next = changed == null ? new LinkedHashMap<>() : new LinkedHashMap<>(old);
         Map<String, Entry> snoozes = read(context, SNOOZED);
         long now = System.currentTimeMillis();
         SharedPreferences preferences = AlarmReceiver.preferences(context);
         boolean alarms = preferences.getBoolean("allowAlarms", false);
         boolean reminders = preferences.getBoolean("allowReminders", true);
         boolean permission = AlarmReceiver.canSchedule(context);
-        for (Entry definition : definitions.values()) {
+        for (String id : changed == null ? definitions.keySet() : changed) {
+            next.remove(id);
+            Entry definition = definitions.get(id);
+            if (definition == null) continue;
             Schedule schedule = definition.schedule;
             boolean allowed = schedule.reminder() ? reminders : alarms && permission;
             if (!allowed || !schedule.enabled() || isDismissed(context,schedule)) continue;
@@ -137,6 +199,7 @@ final class LocalAlarms {
         for (String id : old.keySet()) if (!next.containsKey(id)) cancel(context, AlarmReceiver.RING, id);
         snoozes.entrySet().removeIf(item -> {
             String id = item.getKey();
+            if (changed != null && !changed.contains(id)) return false;
             Entry snooze = item.getValue();
             Entry definition = definitions.get(id);
             boolean valid = alarms && permission && definition != null && definition.schedule.enabled()
@@ -146,8 +209,11 @@ final class LocalAlarms {
             if (!valid) cancel(context, AlarmReceiver.SNOOZE_RING, id);
             return !valid;
         });
-        store(context, INSTALLED, next);
-        store(context, SNOOZED, snoozes);
+        SharedPreferences.Editor editor = preferences.edit();
+        boolean dirty = write(preferences, editor, INSTALLED, next);
+        dirty |= write(preferences, editor, SNOOZED, snoozes);
+        if (saveDefinitions) dirty |= write(preferences, editor, DEFINITIONS, definitions);
+        if (dirty) editor.commit();
         return next;
     }
 
@@ -189,18 +255,27 @@ final class LocalAlarms {
         }
     }
 
-    static synchronized void fire(Context context, Intent intent) {
+    static void fire(Context context, Intent intent) {
+        if (!fireIfCurrent(context, intent)) return;
+        TodayWidget.updateAll(context);
+        RoomSync.enqueue(context);
+    }
+
+    private static synchronized boolean fireIfCurrent(Context context, Intent intent) {
         String id = intent.getStringExtra("id");
         String version = intent.getStringExtra("version");
         boolean snoozed = AlarmReceiver.SNOOZE_RING.equals(intent.getAction());
         String store = snoozed ? SNOOZED : INSTALLED;
         Map<String, Entry> entries = read(context, store);
         Entry entry = id == null ? legacy(context) : entries.get(id);
-        if (entry == null || !entry.schedule.version().equals(version) || isDismissed(context,entry.schedule)) return;
-        if (id != null && entry.time != intent.getLongExtra("at", 0)) return;
+        if (entry == null || !entry.schedule.version().equals(version) || isDismissed(context,entry.schedule)) return false;
+        if (id != null && entry.time != intent.getLongExtra("at", 0)) return false;
         SharedPreferences preferences = AlarmReceiver.preferences(context);
         Schedule schedule = entry.schedule;
-        if (!preferences.getBoolean(schedule.reminder() ? "allowReminders" : "allowAlarms", schedule.reminder())) return;
+        PendingChange pending = pendingChanges.get(schedule.id());
+        if (pending != null && pending.room().equals(preferences.getString("room", ""))
+                && !schedule.version().equals(pending.version())) return false;
+        if (!preferences.getBoolean(schedule.reminder() ? "allowReminders" : "allowAlarms", schedule.reminder())) return false;
         entries.remove(schedule.id());
         if (id == null) preferences.edit().putLong("alarmAt", 0).commit();
         if (!snoozed && id != null) {
@@ -219,8 +294,7 @@ final class LocalAlarms {
             try { context.startForegroundService(sound); }
             catch (IllegalStateException error) { Alerts.reminder(context, schedule); }
         }
-        TodayWidget.updateAll(context);
-        RoomSync.enqueue(context);
+        return true;
     }
 
     private static boolean arm(Context context, Entry entry, String action) {
@@ -292,15 +366,25 @@ final class LocalAlarms {
     }
 
     private static void store(Context context, String key, Map<String, Entry> entries) {
+        SharedPreferences preferences = AlarmReceiver.preferences(context);
+        SharedPreferences.Editor editor = preferences.edit();
+        if (write(preferences, editor, key, entries)) editor.commit();
+    }
+
+    private static boolean write(SharedPreferences preferences, SharedPreferences.Editor editor,
+            String key, Map<String, Entry> entries) {
         JSONObject json = new JSONObject();
         try {
             // Stable ordering avoids triggering preference listeners when the schedules are unchanged.
             for (String id : new java.util.TreeSet<>(entries.keySet())) json.put(id, entries.get(id).json());
-            SharedPreferences preferences = AlarmReceiver.preferences(context);
             String value = json.toString();
-            if (!value.equals(preferences.getString(key, "{}"))) preferences.edit().putString(key, value).commit();
+            if (!value.equals(preferences.getString(key, "{}"))) {
+                editor.putString(key, value);
+                return true;
+            }
         } catch (JSONException error) {
             Log.w("Ryadom", "Could not save local alarms", error);
         }
+        return false;
     }
 }

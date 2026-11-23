@@ -55,7 +55,7 @@ public final class BackgroundSync extends Service {
             listeners.add(reference.addSnapshotListener(MetadataChanges.INCLUDE, (snapshot, error) -> {
                 if(error!=null && error.getCode()==com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED
                         && room.equals(AlarmReceiver.preferences(this).getString("room",""))){
-                    LocalAlarms.replace(this,java.util.Collections.emptyList());
+                    LocalAlarms.clear(this);
                     stopService(new Intent(this,AlarmSound.class));
                     stopSelf();return;
                 }

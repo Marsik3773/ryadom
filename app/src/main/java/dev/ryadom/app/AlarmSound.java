@@ -116,13 +116,31 @@ public final class AlarmSound extends Service {
     }
 
     static void dismiss(android.content.Context context) {
-        LocalAlarms.dismiss(context,new LinkedHashMap<>(ACTIVE));
-        context.stopService(new Intent(context,AlarmSound.class));
+        finishRinging(context, false, () -> {});
     }
 
     static void defer(android.content.Context context) {
-        for (Map.Entry<String, String> item : ACTIVE.entrySet()) LocalAlarms.snooze(context, item.getKey(), item.getValue());
-        context.stopService(new Intent(context,AlarmSound.class));
+        finishRinging(context, true, () -> {});
+    }
+
+    static void finishRinging(android.content.Context context, boolean snooze, Runnable complete) {
+        var app = context.getApplicationContext();
+        String room = AlarmReceiver.preferences(app).getString("room", "");
+        Map<String, String> ringing = new LinkedHashMap<>(ACTIVE);
+        ACTIVE.clear();
+        app.stopService(new Intent(app, AlarmSound.class));
+        LocalAlarms.runCallback(() -> {
+            try {
+                if (!room.equals(AlarmReceiver.preferences(app).getString("room", ""))) return;
+                if (snooze) {
+                    for (var item : ringing.entrySet()) LocalAlarms.snooze(app, item.getKey(), item.getValue());
+                } else {
+                    LocalAlarms.dismiss(app, ringing);
+                }
+            } finally {
+                complete.run();
+            }
+        });
     }
 
     @Override public void onDestroy() {
