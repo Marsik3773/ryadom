@@ -12,7 +12,20 @@
           "package_name": "dev.ryadom.app"
         }
       },
-      "oauth_client": [],
+      "oauth_client": [
+        {
+          "client_id": "767791058930-ap32jlvda6pub9fee7gpo143pj4056cv.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "dev.ryadom.app",
+            "certificate_hash": "c62383ad6de823621687d604400a3800d160d7f3"
+          }
+        },
+        {
+          "client_id": "767791058930-hchr4dbaq7afp398s5ikrk5eohh75ims.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
       "api_key": [
         {
           "current_key": "AIzaSyBKa95PLdECpQPax6u4XWOXRWMu2y70McU"
@@ -20,7 +33,19 @@
       ],
       "services": {
         "appinvite_service": {
-          "other_platform_oauth_client": []
+          "other_platform_oauth_client": [
+            {
+              "client_id": "767791058930-hchr4dbaq7afp398s5ikrk5eohh75ims.apps.googleusercontent.com",
+              "client_type": 3
+            },
+            {
+              "client_id": "767791058930-titj36jkk850ei053e7468m2574c3a0f.apps.googleusercontent.com",
+              "client_type": 2,
+              "ios_info": {
+                "bundle_id": "dev.ryadom.app.ios"
+              }
+            }
+          ]
         }
       }
     }
