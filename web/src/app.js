@@ -4,13 +4,20 @@ import { browserLocalPersistence, connectAuthEmulator, getAuth, GoogleAuthProvid
 import { addDoc, arrayUnion, collection, connectFirestoreEmulator, deleteDoc, deleteField, doc, FieldPath, getDoc,
   initializeFirestore, onSnapshot, persistentLocalCache, persistentMultipleTabManager, query, runTransaction,
   serverTimestamp, setDoc, updateDoc, where } from 'firebase/firestore';
+import { createAppearance } from './appearance.js';
 import { deviceZone, localDateTime, nextAlarm, nextUsingSameTime, offsetLabel, recipient, weekdays, wallTime, zoneOf } from './schedule.js';
 
 const $ = id => document.getElementById(id);
 const main = $('main');
 const dialog = $('dialog');
 const codePattern = /^[\w-]{32}$/;
-const views = { today: 'Сегодня', notes: 'Заметки', alarms: 'Будильники' };
+const design = __ANDROID_DESIGN__;
+const appearance = createAppearance(design);
+const views = { today: ['Сегодня', 'today'], alarms: ['Будильники', 'alarm'],
+  notes: ['Заметки', 'notes'], settings: ['Настройки', 'settings'] };
+const groupSwitch = $('group-switch');
+const groupSelect = $('groups');
+const manageGroup = $('manage');
 const timeLabel = new Intl.DateTimeFormat('ru', { hour: '2-digit', minute: '2-digit' });
 const dateLabel = new Intl.DateTimeFormat('ru', { day: 'numeric', month: 'short' });
 const fullDate = new Intl.DateTimeFormat('ru', { weekday: 'long', day: 'numeric', month: 'long' });
@@ -32,7 +39,8 @@ if (localEmulators) {
 
 let user, roomId = '', room, groupSubscription;
 let groups = [], profiles = new Map(), folders = [], notes = [], alarms = [], roomSubscriptions = [];
-let view = 'today', search = '', folder = '', archived = false, alarmFilter = 'all';
+let view = 'today', search = '', folder = '*', archived = false;
+let alarmFilter = 'all', alarmRecipient = 'both', chosenMember = '';
 let notificationWorker, toastTimer, lastNotificationCheck = Date.now();
 let fired = new Map();
 
@@ -48,6 +56,39 @@ function button(label, action, style = '') {
   result.addEventListener('click', () => action(result));
   return result;
 }
+function icon(name) {
+  const make = tag => document.createElementNS('http://www.w3.org/2000/svg', tag);
+  const svg = make('svg');
+  const source = design.icons[name];
+  svg.setAttribute('viewBox', source.viewBox);
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('class', 'icon');
+  for (const data of source.paths) {
+    const path = make('path');
+    path.setAttribute('d', data.pathData);
+    path.setAttribute('fill', data.fillColor && !data.fillColor.includes('transparent') ? 'currentColor' : 'none');
+    if (data.strokeColor) path.setAttribute('stroke', 'currentColor');
+    if (data.strokeWidth) path.setAttribute('stroke-width', data.strokeWidth);
+    if (data.strokeLineCap) path.setAttribute('stroke-linecap', data.strokeLineCap);
+    if (data.strokeLineJoin) path.setAttribute('stroke-linejoin', data.strokeLineJoin);
+    svg.append(path);
+  }
+  return svg;
+}
+function iconButton(glyph, label, action, style = '') {
+  const control = button('', action, 'icon-button ' + style);
+  control.setAttribute('aria-label', label);
+  control.title = label;
+  control.append(icon(glyph));
+  return control;
+}
+$('brand').prepend(icon('brand'));
+$('brand').addEventListener('click', event => {
+  event.preventDefault();
+  navigate('today');
+});
+window.addEventListener('ryadom-appearance-change', render);
+
 function toast(message) {
   const element = $('toast');
   element.textContent = message;
@@ -103,7 +144,11 @@ function clearRoom() {
   folders = [];
   notes = [];
   alarms = [];
-  folder = '';
+  folder = '*';
+  archived = false;
+  alarmFilter = 'all';
+  alarmRecipient = 'both';
+  chosenMember = '';
   fired = new Map();
 }
 function openRoom(id, remember = true) {
@@ -141,7 +186,7 @@ function openRoom(id, remember = true) {
   }
 }
 function updateGroups() {
-  const select = $('groups');
+  const select = groupSelect;
   const known = [...groups];
   if (roomId && !known.includes(roomId)) known.unshift(roomId);
   select.replaceChildren();
@@ -149,9 +194,9 @@ function updateGroups() {
   for (const [index, id] of known.entries()) select.append(new Option('Группа ' + (index + 1), id));
   select.append(new Option('Создать или войти по коду', 'add'));
   if (roomId) select.value = roomId;
-  $('manage').disabled = !room;
+  manageGroup.disabled = !room;
 }
-$('groups').addEventListener('change', event => {
+groupSelect.addEventListener('change', event => {
   if (event.target.value === 'add') {
     updateGroups();
     groupDialog();
@@ -172,11 +217,11 @@ onAuthStateChanged(auth, current => {
   clearRoom();
   user = current;
   groups = [];
-  $('gate').hidden = !!user;
-  $('layout').hidden = !user;
-  $('account').hidden = !user;
-  if (!user) return;
-  $('account').textContent = user.displayName?.split(' ')[0] || 'Аккаунт';
+  if (!user) {
+    view = 'today';
+    render();
+    return;
+  }
   const saved = rememberedRoom();
   if (saved && codePattern.test(saved)) openRoom(saved, false);
   groupSubscription = onSnapshot(query(collection(db, 'rooms'), where('members', 'array-contains', user.uid)), snapshot => {
@@ -193,23 +238,39 @@ onAuthStateChanged(auth, current => {
 
 function showDialog(title, draw, save) {
   dialog.replaceChildren();
+  dialog.className = save?.layout || '';
   const heading = node('h2', '', title);
   heading.id = 'dialog-title';
   const form = node('form', 'fields');
-  form.append(heading);
+  if (save?.layout) {
+    const top = node('div', 'editor-top');
+    top.append(iconButton('close', 'Закрыть', () => dialog.close()), heading);
+    form.append(top);
+  } else {
+    form.append(heading);
+  }
   draw(form);
   const controls = node('div', 'actions');
-  controls.append(button(save ? 'Отмена' : 'Готово', () => dialog.close(), 'quiet'));
+  if (!save?.layout) controls.append(button(save ? 'Отмена' : 'Готово', () => dialog.close(), 'quiet'));
   if (save) {
     const submit = node('button', 'button primary', save.label || 'Сохранить');
     submit.type = 'submit';
+    const errorText = node('p', 'form-error');
+    errorText.hidden = true;
+    errorText.setAttribute('role', 'alert');
+    form.append(errorText);
     controls.append(submit);
     form.addEventListener('submit', async event => {
       event.preventDefault();
       if (submit.disabled) return;
       submit.disabled = true;
+      errorText.hidden = true;
       try { await save.run(form, event.submitter); dialog.close(); }
-      catch (error) { report(error, error.messageCode || save.error); }
+      catch (error) {
+        errorText.textContent = error.messageCode || save.error || 'Не удалось сохранить. Проверьте интернет и доступ к группе.';
+        errorText.hidden = false;
+        errorText.scrollIntoView({ block: 'nearest' });
+      }
       finally { submit.disabled = false; }
     });
   }
@@ -280,7 +341,7 @@ function groupDialog() {
     }
   });
 }
-$('manage').addEventListener('click', () => {
+manageGroup.addEventListener('click', () => {
   if (!room) return;
   showDialog('Участники', form => {
     const participants = node('ul');
@@ -303,7 +364,9 @@ $('manage').addEventListener('click', () => {
     form.append(button('Открыть другую группу', groupDialog, 'quiet'));
   });
 });
-$('account').addEventListener('click', () => showDialog('Аккаунт', form => {
+$('account').addEventListener('click', openProfile);
+function openProfile() {
+  showDialog('Мой профиль', form => {
   form.append(node('p', '', user.email || user.displayName || 'Google'));
   if (room) form.append(button('Изменить имя в группе', () => showDialog('Имя в группе', inner => {
     field(inner, 'Имя', 'name', profiles.get(user.uid)?.name || user.displayName, { max: 40, required: true });
@@ -314,41 +377,82 @@ $('account').addEventListener('click', () => showDialog('Аккаунт', form =
   } })));
   form.append(button('Уведомления в браузере', enableNotifications, 'quiet'));
   form.append(button('Выйти', action(async () => { await signOut(auth); dialog.close(); }), 'quiet'));
+  });
+}
+
+function header(title) {
+  main.append(node('h1', '', title));
+}
+
+function addSection(title, label, add) {
+  const area = node('section', 'section stack');
+  const heading = node('div', 'heading section-heading');
+  heading.append(node('h2', '', title));
+  if (add) heading.append(iconButton('add', label, add, 'section-add'));
+  area.append(heading);
+  main.append(area);
+  return area;
+}
+
+function placeholder(text) {
+  return node('p', 'secondary empty', text);
+}
+
+function navigate(destination) {
+  view = destination;
+  render();
+  window.scrollTo(0, 0);
+}
+
+const tabs = Object.fromEntries(Object.entries(views).map(([id, [label, symbol]]) => {
+  const tab = button('', () => navigate(id));
+  tab.className = 'nav-button';
+  tab.append(icon(symbol), node('span', '', label));
+  $('tabs').append(tab);
+  return [id, tab];
 }));
 
-function header(title, actionButton) {
-  const row = node('div', 'heading');
-  row.append(node('h1', '', title));
-  if (actionButton) row.append(actionButton);
-  main.append(row);
-}
-function placeholder(text) {
-  const panel = node('div', 'card secondary', text);
-  return panel;
-}
 function render() {
-  if (!user) return;
-  $('account').textContent = profiles.get(user.uid)?.name || user.displayName?.split(' ')[0] || 'Аккаунт';
-  $('manage').disabled = !room;
-  $('tabs').replaceChildren(...Object.entries(views).map(([id, label]) => {
-    const tab = button(label, () => {
-      view = id;
-      render();
-      main.focus();
-    });
-    tab.className = 'nav-button';
+  const signInRequired = !user && view !== 'settings';
+  $('gate').hidden = !signInRequired;
+  $('layout').hidden = signInRequired;
+  for (const [id, tab] of Object.entries(tabs)) {
     if (id === view) tab.setAttribute('aria-current', 'page');
-    return tab;
-  }));
+    else tab.removeAttribute('aria-current');
+  }
+  const profile = $('account');
+  profile.hidden = !user;
+  if (user) {
+    const current = profiles.get(user.uid);
+    const photo = current?.photo;
+    const image = profile.querySelector('img');
+    if (photo && /^[A-Za-z0-9+/=]+$/.test(photo)) {
+      const source = 'data:image/jpeg;base64,' + photo;
+      if (image?.getAttribute('src') !== source) {
+        const avatar = node('img');
+        avatar.src = source;
+        avatar.alt = '';
+        profile.replaceChildren(avatar);
+      }
+    } else if (image || profile.textContent !== (current?.avatar || '●')) {
+      profile.textContent = current?.avatar || '●';
+    }
+  }
+  manageGroup.disabled = !room;
   const focusedSearch = document.activeElement?.id === 'search';
   const selection = focusedSearch ? document.activeElement.selectionStart : 0;
   main.replaceChildren();
+  if (signInRequired) return;
+  if (view === 'settings') {
+    renderSettings();
+    return;
+  }
   if (!room) {
-    header(roomId ? 'Открываем группу' : 'Ваше пространство');
+    header(roomId ? 'Загрузка пространства…' : 'Общее пространство');
     if (roomId) return;
-    const panel = node('div', 'card');
-    panel.append(node('p', '', 'Откройте существующую группу по коду приглашения или создайте новую.'),
-      button('Открыть группы', groupDialog, 'primary'));
+    const panel = node('div', 'card stack');
+    panel.append(node('p', 'secondary', 'Создайте пространство для группы или введите код приглашения.'),
+      button('Создать пространство или войти', groupDialog, 'primary'));
     main.append(panel);
     return;
   }
@@ -360,32 +464,91 @@ function render() {
     $('search').setSelectionRange(selection, selection);
   }
 }
+
+function appearanceChoice(field, label, options, selected) {
+  const setting = button('', () => showDialog(label, form => {
+    const choices = node('div', 'setting-options');
+    choices.append(...options.map(([index, name]) => {
+      const option = button('', () => {
+        appearance.set(field, index);
+        dialog.close();
+        render();
+      }, 'setting-option');
+      const check = node('span', 'selection-check', index === selected ? '✓' : '');
+      check.setAttribute('aria-hidden', 'true');
+      option.append(check, node('span', '', name));
+      option.setAttribute('aria-pressed', String(index === selected));
+      return option;
+    }));
+    form.append(choices);
+  }), 'setting');
+  const name = options.find(([index]) => index === selected)?.[1];
+  setting.append(node('span', '', label), node('span', 'setting-value', name));
+  return setting;
+}
+
+function renderSettings() {
+  header('Настройки');
+  if (user) {
+    const account = node('section', 'card settings-card');
+    account.append(node('h2', '', 'Аккаунт'), node('p', '', user.email || user.displayName || 'Google'),
+      button('Мой профиль', openProfile));
+    main.append(account);
+  }
+  const look = node('section', 'card settings-card');
+  look.append(node('h2', '', 'Оформление'));
+  const { style, mode, accent } = appearance.current;
+  look.append(appearanceChoice('style', 'Стиль', design.order.map(index => [index, design.styles[index].name]), style),
+    appearanceChoice('mode', 'Тема', design.modes.map((name, index) => [index, name]), mode));
+  if (style !== 5) look.append(appearanceChoice('accent', 'Акцент', design.accents.map((name, index) => [index, name]), accent));
+  main.append(look);
+  if (!user) return;
+  const alerts = node('section', 'card settings-card');
+  alerts.append(node('h2', '', 'Уведомления'),
+    button('Уведомления в браузере', enableNotifications),
+    node('p', 'secondary', 'Уведомления приходят, пока сайт открыт.'));
+  main.append(alerts);
+  const space = node('section', 'card settings-card');
+  groupSwitch.hidden = false;
+  space.append(groupSwitch);
+  main.append(space);
+}
+
 function renderToday() {
-  main.append(node('p', 'secondary', fullDate.format(Date.now())));
-  header('Сегодня', button('Новая заметка', () => editNote(), 'primary'));
   const now = Date.now();
+  const date = fullDate.format(now);
+  main.append(node('p', 'screen-date secondary', date[0].toUpperCase() + date.slice(1)));
+  header('Сегодня');
+  const alarms = activities();
   let nearest;
-  for (const alarm of activities()) {
+  for (const alarm of alarms) {
     if (!scheduleForMe(alarm)) continue;
     const at = nextAlarm(alarm, now);
     if (at && (!nearest || at < nearest.at)) nearest = { alarm, at };
   }
-  const hero = node('section', 'card hero');
-  hero.append(node('h2', '', 'Ближайший будильник'));
-  if (nearest) {
-    hero.append(node('p', 'clock', timeLabel.format(nearest.at)),
-      node('p', '', nearest.alarm.title + ' · ' + dateLabel.format(nearest.at)));
-  } else {
-    hero.append(node('p', 'secondary', 'На ближайшее время ничего не запланировано.'),
-      button('Поставить будильник', () => editAlarm()));
+  if (nearest) main.append(alarmCard(nearest.alarm, true, nearest.at));
+  else {
+    const empty = node('section', 'card');
+    empty.append(node('h2', '', 'Общий будильник'),
+      node('p', 'secondary', 'На ближайшее время ничего не запланировано'),
+      button('Поставить будильник', () => editAlarm(), 'primary full'));
+    main.append(empty);
   }
-  main.append(hero);
-  const section = node('section', 'section stack');
-  section.append(node('h2', '', 'Заметки'));
-  const relevant = notes.filter(note => !note.archived).sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned)).slice(0, 3);
-  if (relevant.length) relevant.forEach(note => section.append(noteCard(note)));
-  else section.append(placeholder('В группе ещё нет заметок.'));
-  main.append(section);
+  const alarmSection = addSection('Будильники', 'Добавить будильник', () => editAlarm());
+  alarms.filter(scheduleForMe).sort(byClockTime).slice(0, 3)
+    .forEach(alarm => alarmSection.append(alarmCard(alarm)));
+  const section = addSection('Общие заметки', 'Добавить заметку', () => editNote());
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+  const pending = notes.filter(note => !note.archived && note.dueAt >= +start && note.dueAt < +end)
+    .sort((a, b) => a.dueAt - b.dueAt);
+  const relevant = pending.length ? pending : notes.filter(note => !note.archived && !note.pinned).slice(0, 3);
+  if (relevant.length) relevant.forEach(note => section.append(noteCard(note, false)));
+  else section.append(placeholder('Заметок пока нет'));
+  const pinned = notes.find(note => note.pinned && !note.archived);
+  if (pinned) addSection('Закреплённое').append(noteCard(pinned, false));
 }
 function checklist(note) {
   return Object.entries(note.items || {}).filter(([, item]) => typeof item?.text === 'string')
@@ -404,12 +567,18 @@ function noteReference(note) { return doc(collectionIn('notes'), note.id); }
 function patchNote(note, fields) {
   return updateDoc(noteReference(note), { ...fields, updated: serverTimestamp() });
 }
-function noteCard(note) {
-  const card = node('article', 'card');
-  card.append(checkbox(note.text, note.done, input => {
+function noteCard(note, showItems = true) {
+  const card = node('article', 'card note-card');
+  const title = node('div', 'note-title');
+  const complete = checkbox('', note.done, input => {
     patchNote(note, { done: input.checked }).catch(error => report(error));
-  }));
-  card.firstChild.lastChild.classList.add('note-text');
+  }).firstChild;
+  complete.setAttribute('aria-label', 'Отметить заметку «' + note.text + '»');
+  const edit = button(note.text, () => editNote(note), 'note-text' + (note.done ? ' done' : ''));
+  title.append(complete, edit);
+  if (showItems) title.append(iconButton('archive', note.archived ? 'Вернуть из архива' : 'В архив',
+    action(() => patchNote(note, { archived: !note.archived })), 'note-archive'));
+  card.append(title);
   if (/^[A-Za-z0-9+/=]+$/.test(note.image || '')) {
     const image = node('img', 'note-photo');
     image.loading = 'lazy';
@@ -417,52 +586,63 @@ function noteCard(note) {
     image.alt = 'Фото заметки';
     card.append(image);
   }
-  const details = [note.pinned ? 'Закреплено' : '', note.tag, folders.find(item => item.id === note.folder)?.name,
+  const details = [note.tag, note.pinned ? 'Закреплено' : '', folders.find(item => item.id === note.folder)?.name,
     note.dueAt ? dateLabel.format(note.dueAt) + ' · ' + timeLabel.format(note.dueAt) : '',
     note.assignee && room.members.includes(note.assignee) ? memberName(note.assignee) : ''].filter(Boolean);
+  if (note.author && room.members.includes(note.author)) details.push(memberName(note.author));
   if (details.length) card.append(node('p', 'secondary small', details.join(' · ')));
-  for (const [id, item] of checklist(note)) {
-    card.append(checkbox(item.text, item.done, input => {
-      updateDoc(noteReference(note), new FieldPath('items', id, 'done'), input.checked,
-        new FieldPath('updated'), serverTimestamp()).catch(error => report(error));
-    }));
+  const items = checklist(note);
+  if (showItems) {
+    for (const [id, item] of items) {
+      card.append(checkbox(item.text, item.done, input => {
+        updateDoc(noteReference(note), new FieldPath('items', id, 'done'), input.checked,
+          new FieldPath('updated'), serverTimestamp()).catch(error => report(error));
+      }));
+    }
+  } else if (items.length) {
+    card.append(node('p', 'secondary small', 'Список · ' + items.filter(([, item]) => item.done).length + ' из ' + items.length));
   }
-  const controls = node('div', 'actions');
-  controls.append(button('Изменить', () => editNote(note), 'quiet'),
-    button(note.archived ? 'Вернуть' : 'В архив', action(() => patchNote(note, { archived: !note.archived })), 'quiet'));
-  card.append(controls);
   return card;
 }
 function renderNotes() {
-  header('Заметки', button('Новая заметка', () => editNote(), 'primary'));
-  const controls = node('div', 'row filters');
+  header('Заметки');
+  const bar = node('div', 'folder-bar');
+  const folderChip = (label, id, inArchive = false) => {
+    const chip = button(label, () => {
+      folder = id;
+      archived = inArchive;
+      render();
+    }, 'chip');
+    chip.setAttribute('aria-pressed', String(archived === inArchive && (inArchive || folder === id)));
+    return chip;
+  };
+  bar.append(folderChip('Все', '*'), folderChip('Без папки', ''),
+    ...folders.map(item => folderChip(item.name, item.id)), folderChip('Архив', '*', true));
+  const addFolder = iconButton('add', 'Папки', manageFolders, 'folder-add');
+  bar.append(addFolder);
+  main.append(bar);
+  const selected = bar.querySelector('[aria-pressed=true]');
+  if (selected) bar.scrollLeft = Math.max(0, selected.offsetLeft - bar.offsetLeft - 10);
+
   const searchField = node('input');
   searchField.id = 'search';
   searchField.type = 'search';
-  searchField.placeholder = 'Поиск по заметкам';
-  searchField.setAttribute('aria-label', 'Поиск по заметкам');
+  searchField.placeholder = 'Найти заметку';
+  searchField.setAttribute('aria-label', 'Найти заметку');
   searchField.value = search;
-  const folderField = node('select');
-  folderField.setAttribute('aria-label', 'Папка');
-  folderField.append(new Option('Все папки', ''), ...folders.map(item => new Option(item.name, item.id)));
-  folderField.value = folder;
-  controls.append(searchField, folderField,
-    button(archived ? 'К активным' : 'Архив', () => { archived = !archived; render(); }, 'quiet'),
-    button('Папки', manageFolders, 'quiet'));
-  const results = node('div', 'section stack');
-  main.append(controls, results);
+  const results = node('div', 'stack note-list');
+  main.append(searchField, results, iconButton('add', 'Добавить заметку', () => editNote(), 'floating-add primary'));
   function update() {
     results.replaceChildren();
     const term = search.trim().toLocaleLowerCase('ru');
-    const filtered = notes.filter(note => !!note.archived === archived && (!folder || note.folder === folder) &&
+    const filtered = notes.filter(note => !!note.archived === archived && (folder === '*' || (note.folder || '') === folder) &&
       (!term || [note.text, note.tag, ...checklist(note).map(([, item]) => item.text)].some(value =>
         (value || '').toLocaleLowerCase('ru').includes(term))))
       .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned));
     if (filtered.length) filtered.forEach(note => results.append(noteCard(note)));
-    else results.append(placeholder(term ? 'Ничего не найдено.' : 'Здесь ещё нет заметок.'));
+    else results.append(placeholder(term ? 'Ничего не найдено' : 'Здесь пока нет заметок'));
   }
   searchField.addEventListener('input', () => { search = searchField.value; update(); });
-  folderField.addEventListener('change', () => { folder = folderField.value; update(); });
   update();
 }
 function manageFolders() {
@@ -484,10 +664,10 @@ function editNote(note) {
   const initialDue = note?.dueAt ? localDateTime(note.dueAt) : '';
   const ownReminder = !note?.reminderOwner || note.reminderOwner === user.uid;
   showDialog(note ? 'Заметка' : 'Новая заметка', form => {
-    field(form, 'Текст', 'text', note?.text, { multiline: true, max: 4000, required: true });
+    choice(form, 'Папка', 'folder', [['', 'Без папки'], ...folders.map(item => [item.id, item.name])], note?.folder || (folder === '*' ? '' : folder));
+    field(form, 'Текст заметки', 'text', note?.text, { multiline: true, max: 4000, required: true });
     field(form, 'Метка', 'tag', note?.tag, { max: 40 });
     field(form, 'Чек-лист · по одному пункту на строку', 'items', oldItems.map(([, item]) => item.text).join('\n'), { multiline: true });
-    choice(form, 'Папка', 'folder', [['', 'Без папки'], ...folders.map(item => [item.id, item.name])], note?.folder || folder);
     choice(form, 'Ответственный', 'assignee', [['', 'Без назначения'], ...room.members.map(id => [id, memberName(id)])],
       note?.assignee || '');
     const due = field(form, 'Срок', 'due', initialDue, { type: 'datetime-local' });
@@ -503,7 +683,7 @@ function editNote(note) {
       await deleteDoc(noteReference(note));
       dialog.close();
     }), 'danger'));
-  }, { run: async form => {
+  }, { layout: 'note-editor', run: async form => {
     const text = formValue(form, 'text').trim();
     if (!text) throw problem('Введите текст заметки.');
     const fields = { text, tag: formValue(form, 'tag').trim(), folder: formValue(form, 'folder'),
@@ -543,50 +723,131 @@ function editNote(note) {
   } });
 }
 
-function renderAlarms() {
-  header('Будильники', button('Новый будильник', () => editAlarm(), 'primary'));
-  const toolbar = node('div', 'row filters');
-  const filter = node('select');
-  filter.setAttribute('aria-label', 'Показать будильники');
-  filter.append(new Option('Все будильники', 'all'), new Option('Мои и общие', 'mine'),
-    new Option('Включённые', 'enabled'), new Option('Выключенные', 'disabled'));
-  filter.value = alarmFilter;
-  filter.addEventListener('change', () => { alarmFilter = filter.value; render(); });
-  toolbar.append(filter, button('Уведомления на этом устройстве', enableNotifications, 'quiet'));
-  main.append(toolbar);
-  const list = node('div', 'section stack');
-  const selected = activities().filter(alarm => alarmFilter === 'all' ||
-    alarmFilter === 'mine' && scheduleForMe(alarm) ||
-    alarmFilter === 'enabled' && alarm.enabled ||
-    alarmFilter === 'disabled' && !alarm.enabled).sort((a, b) => a.at - b.at);
-  if (selected.length) selected.forEach(alarm => list.append(alarmCard(alarm)));
-  else list.append(placeholder('В этом списке пока нет будильников.'));
-  main.append(list);
-}
-function alarmCard(alarm) {
-  const card = node('article', 'card');
-  const at = nextAlarm(alarm) || alarm.at;
-  const row = node('div', 'row between');
-  row.append(node('strong', 'alarm-time' + (alarm.enabled ? '' : ' off'), timeLabel.format(at)),
-    checkbox('Включён', alarm.enabled, input => {
-      const enabled = input.checked;
-      toggleAlarm(alarm, enabled).catch(error => {
-        if (input.isConnected) input.checked = !enabled;
-        report(error, 'Не удалось переключить будильник.');
-      });
-    }));
-  card.append(row, node('h3', '', alarm.title));
-  const days = weekdays.filter((_, index) => alarm.days & (1 << index));
-  const target = recipient(alarm, room.members);
-  card.append(node('p', 'secondary small', (days.length ? days.join(', ') : dateLabel.format(at))
-    + ' · ' + (target === 'both' ? 'Всей группе' : target ? memberName(target) : 'Будущему участнику')));
-  const people = target === 'both' ? room.members : target ? [target] : [];
-  const zones = people.map(id => memberName(id) + ' ' + offsetLabel(at, id === user.uid ? deviceZone() : profiles.get(id)?.zone));
-  if (zones.length) card.append(node('p', 'secondary small', zones.join(' · ')));
-  card.append(button('Изменить', () => editAlarm(alarm), 'quiet'));
-  return card;
+function byClockTime(a, b) {
+  return timeLabel.format(a.at).localeCompare(timeLabel.format(b.at));
 }
 
+function renderAlarms() {
+  header('Будильники');
+  const tabs = node('div', 'alarm-tabs');
+  const partners = room.members.filter(id => id !== user.uid);
+  const otherLabel = chosenMember && partners.includes(chosenMember) ? memberName(chosenMember) :
+    partners.length === 1 ? memberName(partners[0]) : 'Участники';
+  for (const [key, label] of [['both', 'Общие'], ['mine', 'Мои'], ['others', otherLabel]]) {
+    const item = button(label, () => {
+      if (key !== 'others' || partners.length < 2) {
+        alarmRecipient = key;
+        chosenMember = key === 'others' ? partners[0] || '' : '';
+        render();
+        return;
+      }
+      showDialog('Участники', form => {
+        for (const member of partners) form.append(button(memberName(member), () => {
+          alarmRecipient = key;
+          chosenMember = member;
+          dialog.close();
+          render();
+        }, 'setting-option'));
+      });
+    }, key === alarmRecipient ? 'primary' : '');
+    item.setAttribute('aria-pressed', String(key === alarmRecipient));
+    tabs.append(item);
+  }
+  main.append(tabs);
+  if (window.Notification?.permission !== 'granted') {
+    main.append(button('Разрешить уведомления в браузере', enableNotifications));
+  }
+  const toolbar = node('div', 'alarm-filter');
+  const filter = node('select');
+  filter.setAttribute('aria-label', 'Показать будильники');
+  filter.append(new Option('Все будильники', 'all'), new Option('Включённые', 'enabled'),
+    new Option('Выключенные', 'disabled'));
+  filter.value = alarmFilter;
+  filter.addEventListener('change', () => { alarmFilter = filter.value; render(); });
+  toolbar.append(filter);
+  main.append(toolbar);
+  const list = node('div', 'stack alarm-list');
+  const selected = activities().filter(alarm => {
+    const target = recipient(alarm, room.members) || (alarm.target === 'other' ? 'other' : '');
+    const belongs = alarmRecipient === 'both' ? target === 'both' : alarmRecipient === 'mine' ? target === user.uid :
+      !!target && target !== 'both' && target !== user.uid && (!chosenMember || target === chosenMember);
+    return belongs && (alarmFilter === 'all' || !!alarm.enabled === (alarmFilter === 'enabled'));
+  }).sort(byClockTime);
+  if (selected.length) selected.forEach(alarm => list.append(alarmCard(alarm)));
+  else list.append(placeholder('Здесь пока нет будильников'));
+  main.append(list, iconButton('add', 'Добавить будильник', () => editAlarm(), 'floating-add primary'));
+}
+
+function clockDial(at) {
+  const make = (tag, attributes) => {
+    const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
+    return element;
+  };
+  const face = make('svg', { viewBox: '-25 -25 50 50', 'aria-hidden': 'true', class: 'clock-dial' });
+  face.append(make('circle', { r: 23, fill: 'none', stroke: 'currentColor', opacity: .39 }));
+  for (let index = 0; index < 60; index++) {
+    face.append(make('line', { x1: 0, x2: 0, y1: -21.16, y2: index % 5 ? -19.78 : -17.48,
+      stroke: 'currentColor', opacity: .39, transform: 'rotate(' + index * 6 + ')' }));
+  }
+  const date = new Date(at);
+  const minutes = date.getMinutes();
+  for (const [hand, rotation] of [[-11.27, date.getHours() * 30 + minutes * .5], [-16.56, minutes * 6]]) {
+    face.append(make('line', { x1: 0, x2: 0, y1: 0, y2: hand, stroke: 'currentColor',
+      'stroke-width': 2, transform: 'rotate(' + rotation + ')' }));
+  }
+  return face;
+}
+
+function alarmCard(alarm, hero = false, occurrence = nextAlarm(alarm)) {
+  const card = node('article', 'card alarm-card' + (hero ? ' hero' : ''));
+  const at = occurrence || alarm.at;
+  const edit = button('', () => editAlarm(alarm), 'alarm-info');
+  edit.setAttribute('aria-label', 'Изменить будильник «' + alarm.title + '»');
+  if (hero) {
+    const heading = node('span', 'alarm-hero-heading');
+    heading.append(node('span', '', 'БЛИЖАЙШИЙ БУДИЛЬНИК'), clockDial(at));
+    edit.append(heading);
+  }
+  const timeRow = node('span', 'alarm-time-row');
+  timeRow.append(node('strong', 'alarm-time' + (hero ? ' clock' : '') + (alarm.enabled ? '' : ' off'), timeLabel.format(at)));
+  const target = recipient(alarm, room.members);
+  const people = target === 'both' ? room.members : target ? [target] : [];
+  const zones = node('span', 'alarm-zones');
+  for (const id of people) {
+    const row = node('span', 'alarm-zone');
+    row.append(node('span', '', id === user.uid ? 'Вы' : memberName(id)),
+      node('strong', '', offsetLabel(at, id === user.uid ? deviceZone() : profiles.get(id)?.zone)));
+    zones.append(row);
+  }
+  timeRow.append(zones);
+  const days = weekdays.filter((_, index) => alarm.days & (1 << index));
+  const minutes = Math.max(1, Math.ceil((at - Date.now()) / 60000));
+  const hours = Math.floor(minutes / 60);
+  const remaining = hours >= 24 ? Math.floor(hours / 24) + ' д' :
+    hours ? hours + ' ч' + (minutes % 60 ? ' ' + minutes % 60 + ' мин' : '') : minutes + ' мин';
+  const subtitle = occurrence ? 'Через ' + remaining : days.length ? days.join(', ') : 'Однократно';
+  edit.append(timeRow, node('span', 'alarm-subtitle', subtitle + '  ·  ' + alarm.title));
+  if (hero) edit.append(node('span', 'alarm-target', target === 'both' ? 'Всем' : target === user.uid ? 'Мне' :
+    target ? memberName(target) : 'Будущему участнику'));
+  card.append(edit);
+  if (!hero) {
+    const control = node('input', 'alarm-switch');
+    control.type = 'checkbox';
+    control.checked = !!alarm.enabled;
+    control.setAttribute('role', 'switch');
+    control.setAttribute('aria-label', 'Будильник «' + alarm.title + '»');
+    control.addEventListener('change', () => {
+      const enabled = control.checked;
+      toggleAlarm(alarm, enabled).catch(error => {
+        if (control.isConnected) control.checked = !enabled;
+        report(error, 'Не удалось переключить будильник.');
+      });
+    });
+    card.append(control);
+  }
+  return card;
+}
 async function writeAlarm(alarm, changes, full = false) {
   const fields = { ...changes, version: crypto.randomUUID(), updated: serverTimestamp(), author: user.uid };
   if (!alarm) {
@@ -624,25 +885,95 @@ async function toggleAlarm(alarm, enabled) {
   if (alarm.target === 'other') fields.target = recipient(alarm, room.members) || 'other';
   await writeAlarm(alarm, fields);
 }
+function timeWheel(label, fieldName, current, maximum) {
+  const wheel = node('div', 'time-wheel');
+  const input = node('input');
+  input.type = 'text';
+  input.inputMode = 'numeric';
+  input.pattern = '[0-9]{1,2}';
+  input.name = fieldName;
+  input.required = true;
+  input.maxLength = 2;
+  input.setAttribute('aria-label', label);
+  const wrap = value => ((value % (maximum + 1)) + maximum + 1) % (maximum + 1);
+  const pad = value => String(value).padStart(2, '0');
+  const previous = button('', () => select(wrap(Number(input.value) - 1)), 'wheel-neighbor');
+  const next = button('', () => select(wrap(Number(input.value) + 1)), 'wheel-neighbor');
+  previous.setAttribute('aria-label', 'Уменьшить: ' + label);
+  next.setAttribute('aria-label', 'Увеличить: ' + label);
+  function preview() {
+    const value = Number(input.value);
+    previous.textContent = pad(wrap(value - 1));
+    next.textContent = pad(wrap(value + 1));
+    previous.disabled = next.disabled = !Number.isInteger(value);
+    input.setCustomValidity(value > maximum ? 'Значение должно быть от 00 до ' + maximum : '');
+  }
+  function select(value) {
+    input.value = pad(value);
+    preview();
+  }
+  input.addEventListener('input', preview);
+  input.addEventListener('keydown', event => {
+    if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+      event.preventDefault();
+      select(wrap(Number(input.value) + (event.key === 'ArrowUp' ? 1 : -1)));
+    }
+  });
+  select(Number(current));
+  wheel.append(previous, input, next);
+  return wheel;
+}
+
 function editAlarm(alarm) {
   const zone = alarm ? zoneOf(alarm) : deviceZone();
-  const initialTime = alarm ? localDateTime(alarm.at, zone) : localDateTime(Date.now() + 5 * 60000, zone);
-  const currentTarget = alarm ? recipient(alarm, room.members) || 'other' : 'both';
+  const now = Date.now();
+  const initialTime = localDateTime(alarm ? nextAlarm(alarm) || alarm.at : now + 5 * 60000, zone);
+  const [initialDate, initialClock] = initialTime.split('T');
+  const [hour, minute] = initialClock.split(':');
+  const currentTarget = alarm ? recipient(alarm, room.members) || 'other' :
+    view === 'alarms' && alarmRecipient === 'mine' ? user.uid :
+    view === 'alarms' && alarmRecipient === 'others' ? chosenMember || 'other' : 'both';
+  let dated = !alarm?.days;
+  let selectedDays = alarm?.days || 0;
   showDialog(alarm ? 'Будильник' : 'Новый будильник', form => {
-    field(form, 'Название', 'title', alarm?.title || 'Общий будильник', { max: 80, required: true });
-    field(form, 'Дата и время · ' + zone, 'at', initialTime, { type: 'datetime-local', required: true });
-    choice(form, 'Кому звонить', 'target', [['both', 'Всей группе'], ...room.members.map(id => [id, memberName(id)]),
-      ...(currentTarget === 'other' ? [['other', 'Будущему участнику']] : [])], currentTarget);
-    const fieldset = node('fieldset');
-    fieldset.append(node('legend', '', 'Дни повтора'));
-    const days = node('div', 'days');
+    const wheels = node('div', 'time-wheels');
+    wheels.append(timeWheel('Часы', 'hour', hour, 23), node('span', 'wheel-colon', ':'),
+      timeWheel('Минуты', 'minute', minute, 59));
+    form.append(wheels);
+    const title = field(form, 'Надпись будильника', 'title', alarm?.title || 'Подъём', { max: 80, required: true });
+    title.className = 'alarm-editor-title';
+
+    const modes = node('div', 'alarm-editor-modes');
+    const days = node('div', 'alarm-editor-days');
+    const dateField = node('div', 'alarm-editor-date');
+    const date = field(dateField, 'Дата · ' + zone, 'date', initialDate, { type: 'date', required: true });
+    const repeat = button('Повтор по дням', () => showMode(false));
+    const onDate = button('Выбрать дату', () => showMode(true));
+    modes.append(repeat, onDate);
     weekdays.forEach((day, index) => {
-      const control = checkbox(day, alarm?.days & (1 << index), () => {});
-      control.firstChild.name = 'day' + index;
+      const bit = 1 << index;
+      const control = button(day, () => {
+        selectedDays ^= bit;
+        control.setAttribute('aria-pressed', String(!!(selectedDays & bit)));
+      }, 'weekday');
+      control.setAttribute('aria-pressed', String(!!(selectedDays & bit)));
       days.append(control);
     });
-    fieldset.append(days);
-    form.append(fieldset);
+    function showMode(isDate) {
+      dated = isDate;
+      repeat.classList.toggle('primary', !isDate);
+      repeat.setAttribute('aria-pressed', String(!isDate));
+      onDate.classList.toggle('primary', isDate);
+      onDate.setAttribute('aria-pressed', String(isDate));
+      days.hidden = isDate;
+      dateField.hidden = !isDate;
+      date.disabled = !isDate;
+    }
+    showMode(dated);
+    form.append(modes, days, dateField);
+    choice(form, 'Кому звонить', 'target', [['both', 'Всем'], [user.uid, 'Мне'],
+      ...room.members.filter(id => id !== user.uid).map(id => [id, memberName(id)]),
+      ...(currentTarget === 'other' || room.members.length === 1 ? [['other', 'Будущему участнику']] : [])], currentTarget);
     if (alarm) form.append(button('Удалить будильник', action(async () => {
       if (!confirm('Удалить будильник для всей группы?')) return;
       if (alarm.id === 'legacy') {
@@ -655,16 +986,24 @@ function editAlarm(alarm) {
       } else await deleteDoc(doc(collectionIn('schedules'), alarm.id));
       dialog.close();
     }), 'danger'));
-  }, { run: async form => {
+  }, { layout: 'alarm-editor', run: async form => {
     const title = formValue(form, 'title').trim();
-    if (!title) throw problem('Введите название.');
-    const requested = formValue(form, 'at');
-    const at = alarm && requested === initialTime ? alarm.at : wallTime(requested, zone);
-    const days = weekdays.reduce((mask, _, index) => mask | (form.elements['day' + index].checked ? 1 << index : 0), 0);
-    if (!at || !days && at <= Date.now() && requested !== initialTime) throw problem('Укажите будущее время.');
-    if (!alarm && !days && at <= Date.now()) throw problem('Укажите будущее время.');
+    if (!title) throw problem('Введите надпись.');
+    const clock = ['hour', 'minute'].map(name => formValue(form, name).padStart(2, '0')).join(':');
+    const requested = (dated ? formValue(form, 'date') : initialDate) + 'T' + clock;
+    const days = dated ? 0 : selectedDays;
+    if (!dated && !days) throw problem('Выберите дни повтора.');
+    const unchanged = alarm && requested === initialTime && days === (alarm.days || 0);
+    const at = unchanged ? alarm.at : wallTime(requested, zone);
+    if (!at || !days && at <= Date.now() && (!alarm || !unchanged)) throw problem('Укажите будущее время.');
+    const target = formValue(form, 'target');
     await writeAlarm(alarm, { title, at, days, zone, enabled: alarm?.enabled ?? true,
-      skip: alarm?.at === at && alarm?.days === days ? alarm.skip || 0 : 0, target: formValue(form, 'target') }, true);
+      skip: unchanged ? alarm.skip || 0 : 0, target }, true);
+    if (view === 'alarms') {
+      alarmRecipient = target === 'both' ? 'both' : target === user.uid ? 'mine' : 'others';
+      chosenMember = alarmRecipient === 'others' && target !== 'other' ? target : '';
+      render();
+    }
   } });
 }
 
