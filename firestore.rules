@@ -8,6 +8,7 @@ service cloud.firestore {
     }
     match /rooms/{room} {
       allow get: if signedIn() && request.auth.uid in resource.data.members;
+      allow list: if signedIn() && request.auth.uid in resource.data.members;
       allow create: if signedIn() &&
         room.matches('^[A-Za-z0-9_-]{32}$') &&
         request.resource.data.keys().hasOnly(['members', 'alarmAt', 'alarmVersion']) &&
