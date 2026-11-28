@@ -3,39 +3,38 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta name="theme-color" content="#f4f5f8">
+  <meta name="theme-color" content="#ffffff">
   <meta name="description" content="Общие заметки, списки и будильники">
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" href="./icon-192.png">
   <link rel="apple-touch-icon" href="./icon-192.png">
+  <link rel="preload" href="./fonts/inter.ttf" as="font" type="font/ttf" crossorigin>
   <link rel="stylesheet" href="./style.css">
   <title>Рядом</title>
 </head>
 <body>
   <header class="masthead">
-    <a class="brand" href="./" aria-label="Рядом, главная"><img src="./icon-192.png" alt="" width="40" height="40"> Рядом</a>
+    <a class="brand" id="brand" href="./" aria-label="Рядом, главная">Рядом</a>
     <span id="connection" class="secondary" role="status"></span>
-    <button id="account" class="button quiet" hidden>Аккаунт</button>
+    <button id="account" class="profile-button" type="button" aria-label="Мой профиль" hidden>●</button>
   </header>
   <div id="layout" class="layout" hidden>
-    <aside class="sidebar" aria-label="Навигация">
-      <div class="group-switch">
-        <label for="groups">Пространство</label>
-        <select id="groups" aria-label="Пространство"></select>
-        <button id="manage" class="button quiet" type="button">Участники и приглашение</button>
-      </div>
-      <nav id="tabs" aria-label="Разделы"></nav>
-    </aside>
-    <main id="main" tabindex="-1"></main>
+    <main id="main" class="screen" tabindex="-1"></main>
   </div>
-  <main id="gate" class="gate">
-    <div id="session" class="login card">
+  <main id="gate" class="screen gate">
       <h1>Войти в Рядом</h1>
+    <div id="session" class="login card">
       <p class="secondary">Общие заметки и будильники вашей группы.</p>
       <button id="google" class="button primary" type="button" disabled>Продолжить с Google</button>
       <p class="small secondary">Уже пользуетесь Рядом на Android? Сначала привяжите Google в настройках приложения на том телефоне. Затем войдите сюда с той же почтой.</p>
     </div>
   </main>
+  <nav id="tabs" class="tabs" aria-label="Разделы"></nav>
+  <div id="group-switch" class="group-switch" hidden>
+    <label for="groups">Пространство</label>
+    <select id="groups" aria-label="Пространство"></select>
+    <button id="manage" class="button quiet" type="button">Участники и приглашение</button>
+  </div>
   <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
   <div id="toast" class="toast" role="status" hidden></div>
   <script src="./firebase-config.js"></script>
