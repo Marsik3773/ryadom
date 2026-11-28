@@ -21,6 +21,7 @@ import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
@@ -41,7 +42,18 @@ import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
+import androidx.credentials.CredentialManager;
+import androidx.credentials.CredentialManagerCallback;
+import androidx.credentials.CustomCredential;
+import androidx.credentials.GetCredentialRequest;
+import androidx.credentials.GetCredentialResponse;
+import androidx.credentials.exceptions.GetCredentialCancellationException;
+import androidx.credentials.exceptions.GetCredentialException;
 import com.google.firebase.auth.FirebaseAuth;
+import com.google.firebase.auth.FirebaseAuthUserCollisionException;
+import com.google.firebase.auth.GoogleAuthProvider;
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption;
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential;
 import com.google.android.gms.tasks.Task;
 import com.google.firebase.firestore.DocumentReference;
 import com.google.firebase.firestore.DocumentSnapshot;
@@ -110,6 +122,7 @@ public final class MainActivity extends Activity {
     private boolean widgetNotesLoaded, widgetFoldersLoaded;
     private String screen = "today";
     private boolean archive, visible, busy, schedulesLoaded;
+    private boolean googleInProgress, searchedGroups;
     private boolean localSchedulesReady;
     private int alarmFilter = 0;
     private final Set<String> selectedAlarms = new LinkedHashSet<>();
@@ -145,7 +158,10 @@ public final class MainActivity extends Activity {
         build();
         widgetRequest=saved==null&&getIntent().hasExtra("widget_action")?getIntent():null;
         render(true);
-        if(preferences.getString("nickname","").isEmpty())handler.post(()->editProfile(true));
+        var current = FirebaseAuth.getInstance().getCurrentUser();
+        if (current != null && current.isAnonymous() && preferences.getString("nickname", "").isEmpty()) {
+            handler.post(() -> editProfile(true));
+        }
     }
 
     @Override public void onSaveInstanceState(Bundle state) {
@@ -227,13 +243,15 @@ public final class MainActivity extends Activity {
     }
 
     private void connect() {
-        FirebaseAuth auth = FirebaseAuth.getInstance();
-        if (auth.getCurrentUser() != null) {
-            uid = auth.getCurrentUser().getUid();
+        var auth = FirebaseAuth.getInstance();
+        var current = auth.getCurrentUser();
+        if (current != null) {
+            uid = current.getUid();
             subscribe();
+            if (!current.isAnonymous() && roomId.isEmpty() && !searchedGroups) restoreGroups();
             return;
         }
-        if (busy) return;
+        if (googleClientId() != 0 || busy) return;
         busy = true;
         issue = null;
         render(false);
@@ -241,8 +259,82 @@ public final class MainActivity extends Activity {
             if (isDestroyed()) return;
             uid = result.getUser().getUid();
             busy = false;
-            if (visible) subscribe();
+            if (!visible) return;
+            subscribe();
+            if (preferences.getString("nickname", "").isEmpty()) editProfile(true);
         }).addOnFailureListener(error -> fail("Не удалось подключиться к Firebase. Проверьте интернет."));
+    }
+
+    private int googleClientId() {
+        return getResources().getIdentifier("default_web_client_id", "string", getPackageName());
+    }
+
+    private void googleSignIn() {
+        if (googleInProgress) return;
+        int resource = googleClientId();
+        if (resource == 0) {
+            tell("Вход через Google ещё не настроен для этой сборки.");
+            return;
+        }
+        var auth = FirebaseAuth.getInstance();
+        var original = auth.getCurrentUser();
+        var option = new GetSignInWithGoogleOption.Builder(getString(resource)).build();
+        var request = new GetCredentialRequest.Builder().addCredentialOption(option).build();
+        googleInProgress = true;
+        CredentialManager.create(this).getCredentialAsync(this, request, new CancellationSignal(), getMainExecutor(),
+                new CredentialManagerCallback<GetCredentialResponse, GetCredentialException>() {
+                    @Override public void onResult(GetCredentialResponse response) {
+                        if (isDestroyed()) return;
+                        try {
+                            if (!(response.getCredential() instanceof CustomCredential credential)
+                                    || !GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL.equals(credential.getType())) {
+                                throw new IllegalArgumentException("Unexpected credential");
+                            }
+                            var token = GoogleIdTokenCredential.createFrom(credential.getData()).getIdToken();
+                            var google = GoogleAuthProvider.getCredential(token, null);
+                            var task = original != null ? original.linkWithCredential(google) : auth.signInWithCredential(google);
+                            task.addOnCompleteListener(MainActivity.this, result -> {
+                                googleInProgress = false;
+                                if (result.isSuccessful()) {
+                                    connect();
+                                    if (original != null) tell("Google привязан. Группа и профиль сохранены.");
+                                } else if (result.getException() instanceof FirebaseAuthUserCollisionException) {
+                                    tell("Эта почта уже связана с другим профилем. Выберите другую почту. Ваш профиль сохранён.");
+                                } else {
+                                    tell("Не удалось подключить Google. Текущий профиль сохранён.");
+                                }
+                            });
+                        } catch (Exception error) {
+                            googleInProgress = false;
+                            tell("Не удалось получить данные аккаунта Google.");
+                        }
+                    }
+
+                    @Override public void onError(GetCredentialException error) {
+                        googleInProgress = false;
+                        if (!(error instanceof GetCredentialCancellationException)) tell("Не удалось открыть вход через Google.");
+                    }
+                });
+    }
+
+    private void restoreGroups() {
+        if (uid == null || busy) return;
+        searchedGroups = true;
+        String account = uid;
+        database.collection("rooms").whereArrayContains("members", account).get()
+                .addOnSuccessListener(snapshot -> {
+                    if (isDestroyed() || !account.equals(uid) || !roomId.isEmpty() || snapshot.isEmpty()) return;
+                    List<DocumentSnapshot> groups = snapshot.getDocuments();
+                    if (groups.size() == 1) {
+                        openRoom(groups.get(0).getId());
+                    } else if (visible) {
+                        String[] labels = new String[groups.size()];
+                        for (int i = 0; i < labels.length; i++) labels[i] = "Группа " + (i + 1)
+                                + " · " + groups.get(i).getId().substring(0, 6);
+                        choose("Ваши группы", labels, -1, index -> openRoom(groups.get(index).getId()));
+                    }
+                })
+                .addOnFailureListener(error -> android.util.Log.w("Ryadom", "Could not discover groups", error));
     }
 
     private DocumentReference roomRef() { return database.collection("rooms").document(roomId); }
@@ -395,7 +487,16 @@ public final class MainActivity extends Activity {
         selectedAlarms.clear();
         selectedNotes.clear();
         preferences.edit().putString("room", code).apply();
-        publishProfile();
+        DocumentReference profileRef = roomRef().collection("profiles").document(uid);
+        Map<String, Object> profileSeed = profileFields();
+        database.runTransaction(transaction -> {
+            DocumentSnapshot profile = transaction.get(profileRef);
+            if (!profile.exists() && !profileSeed.isEmpty()) transaction.set(profileRef, profileSeed);
+            return profile;
+        }).addOnSuccessListener(profile -> {
+            if (!code.equals(roomId) || isDestroyed()) return;
+            if (profile.exists()) adoptProfile(profile);
+        });
         if(visible) BackgroundSync.start(this);
         if (visible) subscribe();
     }
@@ -511,13 +612,32 @@ public final class MainActivity extends Activity {
 
     private void publishProfile(){
         if(uid==null||roomId.isEmpty())return;
+        Map<String, Object> profile = profileFields();
+        if (profile.isEmpty()) return;
+        roomRef().collection("profiles").document(uid).set(profile, SetOptions.merge())
+            .addOnFailureListener(e->tell("Не удалось синхронизировать профиль"));
+    }
+
+    private Map<String, Object> profileFields() {
         String name=preferences.getString("nickname","");
-        if(name.isEmpty())return;
+        if (name.isEmpty()) {
+            var current = FirebaseAuth.getInstance().getCurrentUser();
+            if (current == null || current.getDisplayName() == null) return Collections.emptyMap();
+            name = current.getDisplayName().trim();
+            if (name.isEmpty()) return Collections.emptyMap();
+            if (name.length() > 40) name = name.substring(0, 40);
+        }
         Map<String,Object> profile=new HashMap<>();
         profile.put("name",name);profile.put("avatar","●");
         profile.put("photo",preferences.getString("profilePhoto",""));
-        roomRef().collection("profiles").document(uid).set(profile, SetOptions.merge())
-            .addOnFailureListener(e->tell("Не удалось синхронизировать профиль"));
+        return profile;
+    }
+
+    private void adoptProfile(DocumentSnapshot profile) {
+        if (!preferences.getString("nickname", "").isEmpty()) return;
+        preferences.edit().putString("nickname", Schedule.text(profile, "name"))
+                .putString("profilePhoto", Schedule.text(profile, "photo")).apply();
+        requestRender();
     }
 
     private void publishTimeZone() {
@@ -712,7 +832,10 @@ public final class MainActivity extends Activity {
         if(screen.equals("settings")&&uid==null){renderSettings();}
         else if (uid == null) {
             if (busy) addText(content, "Подключение…", 16, design.muted, false);
-            else button(content, "Подключиться", true, this::connect);
+            else if (googleClientId() != 0) {
+                heading("Вход в Рядом");
+                button(content, "Продолжить с Google", true, this::googleSignIn);
+            } else button(content, "Подключиться", true, this::connect);
         } else if (roomId.isEmpty() && !screen.equals("settings")) {
             LinearLayout panel = card(content);
             addText(panel, "Общее пространство", 22, design.text, true);
@@ -721,6 +844,10 @@ public final class MainActivity extends Activity {
             else {
                 button(panel, "Создать пространство", true, this::createRoom);
                 button(panel, "Ввести код", false, this::joinRoom);
+                var current = FirebaseAuth.getInstance().getCurrentUser();
+                if (current != null && !current.isAnonymous()) {
+                    button(panel, "Найти мои группы", false, this::restoreGroups);
+                }
             }
         } else if (room == null && !screen.equals("settings")) {
             addText(content, "Загрузка пространства…", 16, design.muted, false);
@@ -1970,6 +2097,17 @@ public final class MainActivity extends Activity {
 
     private void renderSettings() {
         heading("Настройки");
+        var current = FirebaseAuth.getInstance().getCurrentUser();
+        if (current != null) {
+            LinearLayout account = card(content);
+            addText(account, "Аккаунт", 19, design.text, true);
+            if (current.isAnonymous()) {
+                addText(account, "Привяжите Google на этом телефоне, чтобы открыть текущую группу на сайте.", 14, design.muted, false);
+                button(account, "Привязать Google", true, this::googleSignIn);
+            } else if (current.getEmail() != null) {
+                addText(account, current.getEmail(), 14, design.text, false);
+            }
+        }
         LinearLayout appearance = card(content);
         addText(appearance, "Оформление", 19, design.text, true);
         int[] styles={5,1,2,3,4,6};
