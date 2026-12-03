@@ -11,6 +11,7 @@ import android.os.Build;
 
 public final class AlarmReceiver extends BroadcastReceiver {
     static final String RING = "dev.ryadom.app.RING";
+    static final String WAKE = "dev.ryadom.app.WAKE";
     static final String STOP = "dev.ryadom.app.STOP";
     static final String SNOOZE = "dev.ryadom.app.SNOOZE";
     static final String SNOOZE_RING = "dev.ryadom.app.SNOOZE_RING";
@@ -44,6 +45,8 @@ public final class AlarmReceiver extends BroadcastReceiver {
         if (STOP.equals(action) || SNOOZE.equals(action)) {
             PendingResult pending = goAsync();
             AlarmSound.finishRinging(context, SNOOZE.equals(action), pending::finish);
+        } else if (WAKE.equals(action)) {
+            WakeRequest.fire(context, intent);
         } else if (RING.equals(action) || SNOOZE_RING.equals(action)) {
             inBackground(() -> LocalAlarms.fire(context, intent));
         } else if (Intent.ACTION_BOOT_COMPLETED.equals(action) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)

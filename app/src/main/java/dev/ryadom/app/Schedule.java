@@ -45,6 +45,23 @@ record Schedule(String id, String title, long at, int days, String zone, long sk
         return new Schedule(id,title,at,days,zone,skip,false,version,author,reminder,target);
     }
 
+    boolean activeAt(long now) {
+        return enabled && (days != 0 || at > now && at != skip);
+    }
+
+    Schedule withEnabled(boolean active, String actor, String recipient, long now) {
+        long time = at;
+        String scheduledZone = zone;
+        if (active && days == 0 && at <= now) {
+            ZoneId timeZone = timeZone();
+            var localTime = Instant.ofEpochMilli(at).atZone(timeZone).toLocalTime();
+            time = upcomingAt(Instant.ofEpochMilli(now).atZone(timeZone), localTime).toInstant().toEpochMilli();
+            scheduledZone = timeZone.getId();
+        }
+        return new Schedule(id, title, time, days, scheduledZone, 0, active,
+                UUID.randomUUID().toString(), actor, reminder, recipient);
+    }
+
     ZoneId timeZone() {
         try { return ZoneId.of(zone); }
         catch (java.time.DateTimeException error) { return ZoneId.systemDefault(); }

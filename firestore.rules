@@ -1,4 +1,9 @@
 rules_version = '2';
+// Alarm presets belong to a room and have a name, an immutable audience, up to 50
+// distinct schedule IDs, and a server update timestamp. Schedule IDs are local
+// to the room. A link may outlive its schedule until the preset is edited.
+// Wake requests are one-slot mailboxes keyed by the recipient's UID. The sender
+// UID, request UUID, and server timestamp are the entire document.
 service cloud.firestore {
   match /databases/{database}/documents {
     function signedIn() { return request.auth != null; }
@@ -104,6 +109,47 @@ service cloud.firestore {
             request.resource.data.target == 'other' ||
             request.resource.data.target in get(/databases/$(database)/documents/rooms/$(room)).data.members);
         allow delete: if member(room);
+      }
+      match /alarmPresets/{preset} {
+        function validJoinedAlarmIds(ids, joined) {
+          // A round trip rejects embedded separators and non-string values.
+          return joined.split(',') == ids &&
+            joined.matches('^[A-Za-z0-9_-]{1,128}(,[A-Za-z0-9_-]{1,128})*$');
+        }
+        function validAlarmIds(ids) {
+          return ids is list && ids.size() <= 50 && ids.toSet().size() == ids.size() &&
+            (ids.size() == 0 || validJoinedAlarmIds(ids, ids.join(',')));
+        }
+        function validPreset(data) {
+          return data.keys().hasOnly(['name','target','alarmIds','updated']) &&
+            data.keys().hasAll(['name','target','alarmIds','updated']) &&
+            data.name is string && data.name.size() > 0 && data.name.size() <= 40 &&
+            data.target is string && data.target.size() <= 128 &&
+            (data.target == 'both' ||
+             data.target in get(/databases/$(database)/documents/rooms/$(room)).data.members) &&
+            validAlarmIds(data.alarmIds) &&
+            data.updated is timestamp && data.updated == request.time;
+        }
+        allow read, delete: if member(room);
+        allow create: if member(room) && validPreset(request.resource.data);
+        allow update: if member(room) && validPreset(request.resource.data) &&
+          request.resource.data.target == resource.data.target;
+      }
+      match /wakeRequests/{recipient} {
+        function validWake(data) {
+          return request.auth.uid != recipient &&
+            recipient in get(/databases/$(database)/documents/rooms/$(room)).data.members &&
+            data.keys().hasOnly(['sender','nonce','sentAt']) &&
+            data.keys().hasAll(['sender','nonce','sentAt']) &&
+            data.sender == request.auth.uid &&
+            data.nonce is string &&
+            data.nonce.matches('^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') &&
+            data.sentAt is timestamp && data.sentAt == request.time;
+        }
+        allow get: if member(room) && request.auth.uid == recipient;
+        allow create: if member(room) && validWake(request.resource.data);
+        allow update: if member(room) && validWake(request.resource.data) &&
+          request.time >= resource.data.sentAt + duration.value(15, 's');
       }
       match /scheduleStates/{device} {
         allow read: if member(room);

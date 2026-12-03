@@ -38,7 +38,10 @@ if (localEmulators) {
 }
 
 let user, roomId = '', room, groupSubscription;
-let groups = [], profiles = new Map(), folders = [], notes = [], alarms = [], roomSubscriptions = [];
+let groups = [], profiles = new Map(), folders = [], notes = [], alarms = [], presets = [], roomSubscriptions = [];
+const applyingPresets = new Set();
+const sendingWake = new Set();
+let lastWake = '';
 let view = 'today', search = '', folder = '*', archived = false;
 let alarmFilter = 'all', alarmRecipient = 'both', chosenMember = '';
 let notificationWorker, toastTimer, lastNotificationCheck = Date.now();
@@ -144,6 +147,10 @@ function clearRoom() {
   folders = [];
   notes = [];
   alarms = [];
+  presets = [];
+  lastWake = '';
+  applyingPresets.clear();
+  sendingWake.clear();
   folder = '*';
   archived = false;
   alarmFilter = 'all';
@@ -176,7 +183,8 @@ function openRoom(id, remember = true) {
     ['profiles', snapshot => profiles = new Map(dataRows(snapshot).map(profile => [profile.id, profile]))],
     ['folders', snapshot => folders = dataRows(snapshot).sort((a, b) => a.name.localeCompare(b.name, 'ru'))],
     ['notes', snapshot => notes = dataRows(snapshot).sort((a, b) => (b.updated?.toMillis() ?? 0) - (a.updated?.toMillis() ?? 0))],
-    ['schedules', snapshot => alarms = dataRows(snapshot)]
+    ['schedules', snapshot => alarms = dataRows(snapshot)],
+    ['alarmPresets', snapshot => presets = dataRows(snapshot)]
   ]) {
     roomSubscriptions.push(onSnapshot(collectionIn(name), snapshot => {
       if (id !== roomId) return;
@@ -184,6 +192,12 @@ function openRoom(id, remember = true) {
       render();
     }, error => { if (id === roomId) report(error); }));
   }
+  roomSubscriptions.push(onSnapshot(doc(roomDoc(id), 'wakeRequests', user.uid),
+    { includeMetadataChanges: true }, snapshot => {
+      if (id === roomId && !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites) {
+        receiveWake(id, snapshot.data()).catch(() => {});
+      }
+    }, () => {}));
 }
 function updateGroups() {
   const select = groupSelect;
@@ -355,6 +369,7 @@ manageGroup.addEventListener('click', () => {
         item.append(avatar);
       }
       item.append(node('span', '', memberName(uid)));
+      if (uid !== user.uid) item.append(button('Разбудить', control => sendWake(uid, control)));
       participants.append(item);
     });
     form.append(participants);
@@ -519,6 +534,8 @@ function renderToday() {
   const date = fullDate.format(now);
   main.append(node('p', 'screen-date secondary', date[0].toUpperCase() + date.slice(1)));
   header('Сегодня');
+  const wake = wakeControl();
+  if (wake) main.append(wake);
   const alarms = activities();
   let nearest;
   for (const alarm of alarms) {
@@ -723,6 +740,174 @@ function editNote(note) {
   } });
 }
 
+const wakeLifetime = 45000;
+const presetLimit = 50;
+
+function wakeControl(preferred = '') {
+  const others = room.members.filter(id => id !== user.uid);
+  if (!others.length) return null;
+  const direct = others.includes(preferred) ? preferred : others.length === 1 ? others[0] : '';
+  return button(direct ? 'Разбудить · ' + memberName(direct) : 'Разбудить участника', control => {
+    if (direct) sendWake(direct, control);
+    else showDialog('Кого разбудить', form => {
+      others.forEach(id => form.append(button(memberName(id), choice => sendWake(id, choice), 'setting-option')));
+    });
+  });
+}
+
+async function sendWake(id, control) {
+  if (!room || user.uid === id || !room.members.includes(id)) return;
+  const key = roomId + '/' + id;
+  if (sendingWake.has(key)) return;
+  sendingWake.add(key);
+  control.disabled = true;
+  const reference = doc(roomDoc(), 'wakeRequests', id);
+  const sender = user.uid;
+  const nonce = crypto.randomUUID();
+  try {
+    // A write-only transaction cannot leave an offline request queued.
+    await runTransaction(db, async transaction => {
+      transaction.set(reference, { sender, nonce, sentAt: serverTimestamp() });
+    });
+    toast('Сигнал отправлен.');
+  } catch {
+    toast('Не удалось отправить сигнал. Проверьте сеть или повторите через 15 секунд.');
+  } finally {
+    sendingWake.delete(key);
+    control.disabled = false;
+  }
+}
+
+async function receiveWake(id, request) {
+  if (!request || !user || request.sender === user.uid || typeof request.nonce !== 'string') return;
+  const elapsed = Date.now() - (request.sentAt?.toMillis() || 0);
+  if (elapsed < -wakeLifetime || elapsed >= wakeLifetime || lastWake === request.nonce) return;
+  const key = 'ryadom-wake/' + user.uid + '/' + id;
+  lastWake = request.nonce;
+  try {
+    if (localStorage.getItem(key) === request.nonce) return;
+    localStorage.setItem(key, request.nonce);
+  } catch { /* The in-memory marker still prevents repeated notifications in this tab. */ }
+  if (window.Notification?.permission === 'granted' && notificationWorker) {
+    const worker = await notificationWorker;
+    if (id !== roomId) return;
+    if (worker) {
+      try {
+        await worker.showNotification('Вас будят', { body: 'Участник группы отправил сигнал.',
+          icon: './icon-192.png', tag: 'wake-' + id + '-' + request.nonce });
+        return;
+      } catch { /* Keep the signal visible in the open site. */ }
+    }
+  }
+  toast('Вас будят · участник группы отправил сигнал.');
+}
+
+const presetScope = (alarm, members) => recipient(alarm, members) || '';
+const presetAlarmActive = (alarm, now) => !!alarm.enabled && (!!alarm.days || alarm.at > now && alarm.skip !== alarm.at);
+
+function eligibleForPreset(scope) {
+  return alarms.filter(alarm => presetScope(alarm, room.members) === scope).sort(byClockTime);
+}
+function presetReference(id) { return doc(collectionIn('alarmPresets'), id); }
+
+function renderPresets(scope) {
+  const section = node('section', 'alarm-presets stack');
+  const heading = node('div', 'heading section-heading');
+  heading.append(node('h2', '', 'Папки будильников'), iconButton('add', 'Новая папка будильников',
+    () => editPreset(scope), 'section-add'));
+  section.append(heading);
+  const eligible = new Map(eligibleForPreset(scope).map(alarm => [alarm.id, alarm]));
+  const now = Date.now();
+  const visible = presets.filter(preset => preset.target === scope).sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+  for (const preset of visible) {
+    const linked = preset.alarmIds.map(id => eligible.get(id)).filter(Boolean);
+    const active = linked.filter(alarm => presetAlarmActive(alarm, now)).length;
+    const card = node('article', 'card preset-card');
+    const edit = button('', () => editPreset(scope, preset), 'preset-edit');
+    edit.setAttribute('aria-label', 'Изменить папку «' + preset.name + '»');
+    edit.append(node('strong', '', preset.name), node('span', 'secondary small', active + ' из ' + linked.length + ' включено'));
+    const control = node('input', 'alarm-switch');
+    control.type = 'checkbox';
+    control.setAttribute('role', 'switch');
+    control.setAttribute('aria-label', 'Папка «' + preset.name + '»');
+    control.checked = linked.length > 0 && active === linked.length;
+    control.disabled = !linked.length || applyingPresets.has(preset.id);
+    control.addEventListener('change', () => applyPreset(preset, control.checked, control));
+    card.append(edit, control);
+    section.append(card);
+  }
+  main.append(section);
+}
+
+async function applyPreset(preset, enabled, control) {
+  if (applyingPresets.has(preset.id)) return;
+  applyingPresets.add(preset.id);
+  control.disabled = true;
+  const space = roomDoc();
+  const reference = doc(space, 'alarmPresets', preset.id);
+  const actor = user.uid;
+  try {
+    const linked = await runTransaction(db, async transaction => {
+      const current = (await transaction.get(reference)).data();
+      if (!current) throw problem('Папка удалена.');
+      const group = (await transaction.get(space)).data();
+      const documents = await Promise.all(current.alarmIds.map(id =>
+        transaction.get(doc(space, 'schedules', id))));
+      const now = Date.now();
+      let count = 0;
+      for (const item of documents) {
+        const alarm = item.data();
+        if (!alarm || presetScope(alarm, group.members) !== current.target) continue;
+        count++;
+        if (enabled ? presetAlarmActive(alarm, now) : !alarm.enabled) continue;
+        const changes = { enabled, skip: 0, version: crypto.randomUUID(),
+          author: actor, target: current.target, updated: serverTimestamp() };
+        if (enabled && !alarm.days && alarm.at <= now) changes.at = nextUsingSameTime(alarm.at, zoneOf(alarm), now);
+        transaction.update(item.ref, changes);
+      }
+      return count;
+    });
+    if (!linked) toast('В папке больше нет доступных будильников.');
+  } catch (error) {
+    report(error, error.messageCode || 'Не удалось переключить папку. Проверьте сеть.');
+  } finally {
+    applyingPresets.delete(preset.id);
+    render();
+  }
+}
+
+function editPreset(scope, preset) {
+  const eligible = eligibleForPreset(scope);
+  const selected = new Set(preset?.alarmIds || []);
+  showDialog(preset ? 'Папка будильников' : 'Новая папка будильников', form => {
+    field(form, 'Название папки', 'name', preset?.name, { max: 40, required: true });
+    form.append(node('p', 'secondary', 'Выберите будильники для папки. Они останутся в основном списке.'));
+    const links = node('div', 'preset-links stack');
+    for (const alarm of eligible) {
+      links.append(checkbox(timeLabel.format(alarm.at) + ' · ' + alarm.title, selected.has(alarm.id), input => {
+        if (input.checked) selected.add(alarm.id);
+        else selected.delete(alarm.id);
+      }));
+      links.lastChild.lastChild.classList.remove('done');
+    }
+    if (!eligible.length) links.append(node('p', 'secondary', 'В этом разделе пока нет будильников.'));
+    form.append(links);
+    if (preset) form.append(button('Удалить папку', action(async () => {
+      if (!confirm('Удалить папку? Будильники останутся в списке.')) return;
+      await deleteDoc(presetReference(preset.id));
+      dialog.close();
+    }), 'danger'));
+  }, { run: async form => {
+    const name = formValue(form, 'name').trim();
+    if (!name) throw problem('Введите название папки.');
+    const alarmIds = eligible.filter(alarm => selected.has(alarm.id)).map(alarm => alarm.id);
+    if (alarmIds.length > presetLimit) throw problem('До 50 будильников в папке.');
+    const data = { name, target: scope, alarmIds, updated: serverTimestamp() };
+    if (preset) await updateDoc(presetReference(preset.id), data);
+    else await addDoc(collectionIn('alarmPresets'), data);
+  } });
+}
+
 function byClockTime(a, b) {
   return timeLabel.format(a.at).localeCompare(timeLabel.format(b.at));
 }
@@ -754,6 +939,10 @@ function renderAlarms() {
     tabs.append(item);
   }
   main.append(tabs);
+  const wake = wakeControl(alarmRecipient === 'others' ? chosenMember || partners[0] : '');
+  if (wake) main.append(wake);
+  const scope = alarmRecipient === 'both' ? 'both' : alarmRecipient === 'mine' ? user.uid : chosenMember;
+  if (scope && (scope === 'both' || room.members.includes(scope))) renderPresets(scope);
   if (window.Notification?.permission !== 'granted') {
     main.append(button('Разрешить уведомления в браузере', enableNotifications));
   }
