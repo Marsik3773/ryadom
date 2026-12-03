@@ -56,6 +56,25 @@ public final class ScheduleTest {
         assertEquals(now.toLocalDate().plusDays(1),Schedule.upcomingAt(now,java.time.LocalTime.of(7,30)).toLocalDate());
     }
 
+    @Test public void presetRearmsAnExpiredOneTimeAlarmAtTheSameLocalTime() {
+        long oldTime = millis("2026-11-23T07:30:00+05:00[Asia/Yekaterinburg]");
+        long now = millis("2026-11-25T18:00:00+05:00[Asia/Yekaterinburg]");
+        Schedule alarm = new Schedule("alarm", "Подъём", oldTime, 0, "Asia/Yekaterinburg", 0,
+                true, "v1", "first", false, "both");
+        assertFalse(alarm.activeAt(now));
+        Schedule updated = alarm.withEnabled(true, "second", "both", now);
+        assertEquals(alarm.id(), updated.id());
+        assertEquals("Asia/Yekaterinburg", updated.zone());
+        assertEquals(millis("2026-11-26T07:30:00+05:00[Asia/Yekaterinburg]"), updated.next(now));
+    }
+
+    @Test public void presetScopeResolvesAnOlderParticipantAlarm() {
+        Schedule alarm = new Schedule("alarm", "Подъём", 1000, 0, "UTC", 0,
+                true, "v1", "first", false, "other");
+        assertEquals("second", AlarmPreset.targetOf(alarm, List.of("first", "second", "third")));
+        assertEquals("", AlarmPreset.targetOf(alarm, List.of("first")));
+    }
+
     @Test public void dismissingLocallySuppressesFutureOccurrencesWithoutChangingRevision() {
         Schedule alarm=new Schedule("alarm","Подъём",1000,127,"UTC",0,true,"v1","first",false,"both");
         Schedule dismissed=alarm.disabledLocally();

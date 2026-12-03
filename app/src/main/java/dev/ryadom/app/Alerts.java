@@ -24,11 +24,17 @@ final class Alerts {
         send(context, "alarm_changes", "Изменения будильников", schedule.id(), schedule.title(), description, "alarms");
     }
 
+    static void wake(Context context, String nonce) {
+        send(context, "wake_requests", "Пробуждения от участников", nonce, WakeRequest.TITLE,
+                "Участник группы отправил сигнал.", "alarms");
+    }
+
     private static void send(Context context, String channel, String channelTitle, String id, String title, String message, String screen) {
         if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) return;
         NotificationManager manager = context.getSystemService(NotificationManager.class);
-        manager.createNotificationChannel(new NotificationChannel(channel, channelTitle, NotificationManager.IMPORTANCE_DEFAULT));
+        manager.createNotificationChannel(new NotificationChannel(channel, channelTitle, channel.equals("wake_requests")
+                ? NotificationManager.IMPORTANCE_HIGH : NotificationManager.IMPORTANCE_DEFAULT));
         Notification notification = new Notification.Builder(context, channel)
                 .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentTitle(title)
                 .setContentText(message).setStyle(new Notification.BigTextStyle().bigText(message))

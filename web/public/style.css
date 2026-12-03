@@ -521,3 +521,12 @@ input.alarm-editor-title { min-height: 58px; }
 .alarm-editor-days .button[aria-pressed="true"] { background: var(--accent); color: var(--surface); }
 .alarm-editor-date input { min-height: 56px; background: var(--accent-soft); }
 .alarm-editor select { min-height: 58px; }
+
+.alarm-presets { margin: 8px 0; }
+.alarm-presets .section-heading h2 { font-size: 16px; }
+.preset-card { display: flex; align-items: center; gap: 12px; }
+.preset-edit.button { flex: 1; background: transparent; padding: 0; text-align: start; color: var(--ink); }
+.preset-edit strong, .preset-edit span { display: block; overflow-wrap: anywhere; }
+.preset-edit strong { font-size: 16px; }
+.preset-links { max-height: 35vh; overflow-y: auto; }
+.member > span { flex: 1; }

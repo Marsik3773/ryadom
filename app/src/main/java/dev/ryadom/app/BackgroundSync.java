@@ -18,6 +18,7 @@ import java.util.List;
 public final class BackgroundSync extends Service {
     private final List<ListenerRegistration> listeners = new ArrayList<>();
     private String activeRoom = "";
+    private String activeUser = "";
 
     static void start(Context context) {
         var settings = AlarmReceiver.preferences(context);
@@ -48,9 +49,12 @@ public final class BackgroundSync extends Service {
                 .setSmallIcon(R.drawable.ic_alarm)
                 .setContentIntent(AlarmReceiver.open(this))
                 .setOngoing(true).build());
-        if (!room.equals(activeRoom)) {
+        var user = com.google.firebase.auth.FirebaseAuth.getInstance().getCurrentUser();
+        String uid = user == null ? "" : user.getUid();
+        if (!room.equals(activeRoom) || !uid.equals(activeUser)) {
             clearListeners();
             activeRoom = room;
+            activeUser = uid;
             var reference = FirebaseFirestore.getInstance().collection("rooms").document(room);
             listeners.add(reference.addSnapshotListener(MetadataChanges.INCLUDE, (snapshot, error) -> {
                 if(error!=null && error.getCode()==com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED
@@ -62,6 +66,7 @@ public final class BackgroundSync extends Service {
                 if (snapshot != null && snapshot.exists() && !snapshot.getMetadata().isFromCache()
                         && !snapshot.getMetadata().hasPendingWrites()) RoomSync.enqueue(this);
             }));
+            if (!uid.isEmpty()) listeners.add(WakeRequest.listen(this, reference, uid));
             listeners.add(reference.collection("schedules").addSnapshotListener(MetadataChanges.INCLUDE, (snapshot, error) -> {
                 if (snapshot != null && !snapshot.getMetadata().isFromCache()
                         && !snapshot.getMetadata().hasPendingWrites()) RoomSync.enqueue(this);

@@ -139,7 +139,10 @@ public final class MainActivity extends Activity {
     private Design design;
     private LinearLayout root, header, content, navigation;
     private ScrollView scroll;
-    private LinearLayout alarmList, nextAlarmPanel;
+    private LinearLayout alarmList, nextAlarmPanel, presetPanel;
+    private final Map<String, AlarmPreset> alarmPresets = new LinkedHashMap<>();
+    private final Set<String> applyingPresets = new LinkedHashSet<>();
+    private final Set<String> sendingWake = new LinkedHashSet<>();
     private TextView emptyAlarmList;
     private AlarmCard upcomingCard;
     private View allowNextAlarm;
@@ -408,6 +411,12 @@ public final class MainActivity extends Activity {
                         if ((widgetRequest != null && widgetReady) ||
                                 (changed && ("today".equals(screen) || "notes".equals(screen)))) requestRender();
                     }));
+            subscriptions.add(reference.collection("alarmPresets").addSnapshotListener((snapshot, error) -> {
+                if (snapshot == null || !reference.getId().equals(roomId)) return;
+                alarmPresets.clear();
+                for (DocumentSnapshot item : snapshot) alarmPresets.put(item.getId(), AlarmPreset.from(item));
+                requestAlarmRender();
+            }));
             listenStates(reference,"profiles",profiles); listenStates(reference,"folders",folders);
             RoomSync.periodic(this);
         }
@@ -504,6 +513,7 @@ public final class MainActivity extends Activity {
     private void clearRoom(){
         unsubscribe();roomId="";room=null;profiles.clear();folders.clear();newFolderNames.clear();alarms.clear();notes.clear();
         selectedAlarms.clear();selectedNotes.clear();
+        alarmPresets.clear();applyingPresets.clear();sendingWake.clear();
         pendingAlarms.clear();legacyMigrationId=null;publishedZone=null;schedulesLoaded=false;localSchedulesReady=false;
         personFilter="";folderFilter="*";archive=false;alarmFilter=0;screen="today";issue=null;
         preferences.edit().remove("room").remove("widget_note").apply();
@@ -525,6 +535,7 @@ public final class MainActivity extends Activity {
             String suffix=id.equals(ids.get(0))?" · Владелец":"";
             item.addView(text(profileName(id)+(id.equals(uid)?" (вы)":"")+suffix,15,design.text,false),
                 new LinearLayout.LayoutParams(0,-2,1));
+            if (!id.equals(uid)) item.addView(smallButton("Разбудить", false, () -> sendWake(id)));
             if(owner&&!id.equals(uid))item.addView(smallButton("Исключить",false,()->{
                 customPrompt("Исключить участника?",text(profileName(id),16,design.text,false),"Исключить",window->{
                     roomRef().update("members",FieldValue.arrayRemove(id),"removed",FieldValue.arrayUnion(id))
@@ -667,10 +678,10 @@ public final class MainActivity extends Activity {
         return android.util.Base64.encodeToString(output.toByteArray(),android.util.Base64.NO_WRAP);
     }
 
-    private void customPrompt(String title,View body,String action,java.util.function.Consumer<android.app.Dialog> onAction){
-        customPrompt(title,body,action,onAction,false);
+    private android.app.Dialog customPrompt(String title,View body,String action,java.util.function.Consumer<android.app.Dialog> onAction){
+        return customPrompt(title,body,action,onAction,false);
     }
-    private void customPrompt(String title, View body, String action, java.util.function.Consumer<android.app.Dialog> onAction,boolean required){
+    private android.app.Dialog customPrompt(String title, View body, String action, java.util.function.Consumer<android.app.Dialog> onAction,boolean required){
         android.app.Dialog window=new android.app.Dialog(this);
         LinearLayout panel=column();panel.setPadding(dp(20),dp(16),dp(20),dp(18));
         panel.setBackground(shape(design.surface,24,design.line));
@@ -682,6 +693,7 @@ public final class MainActivity extends Activity {
         window.setContentView(panel);
         window.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
         window.show();window.getWindow().setLayout(Math.min(getResources().getDisplayMetrics().widthPixels-dp(32),dp(450)),-2);
+        return window;
     }
     private void pickMember(View anchor){
         List<String> labels=new ArrayList<>();List<Runnable> actions=new ArrayList<>();
@@ -810,6 +822,7 @@ public final class MainActivity extends Activity {
         root.removeCallbacks(redrawAlarms);
         alarmCards.clear();
         alarmList = null;
+        presetPanel = null;
         nextAlarmPanel = null;
         upcomingCard = null;
         allowNextAlarm = null;
@@ -1093,11 +1106,12 @@ public final class MainActivity extends Activity {
                 AlarmSound.dismiss(this);
                 requestRender();
             });
-            button(ringing, "Отложить на " + preferences.getInt("snoozeMinutes", 5) + " мин", false, () -> {
+            if (AlarmSound.canSnooze()) button(ringing, "Отложить на " + preferences.getInt("snoozeMinutes", 5) + " мин", false, () -> {
                 AlarmSound.defer(this);
                 requestRender();
             });
         }
+        addWakeButton(content, "");
         nextAlarmPanel = column();
         content.addView(nextAlarmPanel);
         section("Будильники","+",()->editAlarm(null));
@@ -1150,6 +1164,11 @@ public final class MainActivity extends Activity {
             tabs.addView(tab, size);
         }
         content.addView(tabs);
+        if (selectedAlarms.isEmpty()) {
+            addWakeButton(content, alarmFilter == 2 ? personFilter : "");
+            presetPanel = column();
+            content.addView(presetPanel);
+        }
         if (!preferences.getBoolean("allowAlarms", false) || !AlarmReceiver.canSchedule(this)) {
             content.addView(smallButton("Разрешить звонки на телефоне", false, () -> alarmPermission(true)));
         }
@@ -1163,6 +1182,141 @@ public final class MainActivity extends Activity {
         if (selectedAlarms.isEmpty()) {
             floatingAdd("Добавить будильник",()->editAlarm(null));
         }
+    }
+
+    private void addWakeButton(LinearLayout parent, String preferred) {
+        List<String> others = new ArrayList<>(members());
+        others.remove(uid);
+        if (others.isEmpty()) return;
+        String direct = others.contains(preferred) ? preferred : others.size() == 1 ? others.get(0) : "";
+        TextView wake = smallButton(direct.isEmpty() ? "Разбудить участника" : "Разбудить · " + profileName(direct),
+                false, () -> {});
+        wake.setOnClickListener(anchor -> {
+            if (!direct.isEmpty()) {
+                sendWake(direct);
+            } else {
+                List<String> labels = new ArrayList<>();
+                List<Runnable> actions = new ArrayList<>();
+                for (String id : others) {
+                    labels.add("Разбудить · " + profileName(id));
+                    actions.add(() -> sendWake(id));
+                }
+                showPopup(anchor, labels, actions);
+            }
+        });
+        parent.addView(wake);
+    }
+
+    private void sendWake(String recipient) {
+        if (uid.equals(recipient) || !members().contains(recipient) || !sendingWake.add(recipient)) return;
+        WakeRequest.send(roomRef(), uid, recipient).addOnCompleteListener(result -> {
+            sendingWake.remove(recipient);
+            tell(result.isSuccessful() ? "Сигнал отправлен." : "Не удалось отправить сигнал. Проверьте сеть или повторите через 15 секунд.");
+        });
+    }
+
+    private String presetTarget() {
+        return alarmFilter == 0 ? "both" : alarmFilter == 1 ? uid : personFilter;
+    }
+
+    private void renderPresets(List<Schedule> all, long now) {
+        presetPanel.removeAllViews();
+        String target = presetTarget();
+        if (target.isEmpty() || (!"both".equals(target) && !members().contains(target))) return;
+        List<Schedule> eligible = presetAlarms(all, target);
+        List<AlarmPreset> presets = new ArrayList<>();
+        for (AlarmPreset preset : alarmPresets.values()) if (target.equals(preset.target())) presets.add(preset);
+        presets.sort(Comparator.comparing(AlarmPreset::name, java.text.Collator.getInstance(RU)));
+        LinearLayout tools = row();
+        tools.addView(text("Папки будильников", 16, design.text, true), new LinearLayout.LayoutParams(0, -2, 1));
+        tools.addView(iconButton(R.drawable.ic_add, "Новая папка будильников", () -> editPreset(null, target)),
+                new LinearLayout.LayoutParams(dp(42), dp(42)));
+        presetPanel.addView(tools);
+        for (AlarmPreset preset : presets) {
+            List<Schedule> linked = new ArrayList<>();
+            for (Schedule alarm : eligible) if (preset.alarmIds().contains(alarm.id())) linked.add(alarm);
+            int active = (int) linked.stream().filter(alarm -> alarm.activeAt(now)).count();
+            LinearLayout panel = card(presetPanel);
+            LinearLayout row = row();
+            panel.addView(row);
+            LinearLayout summary = column();
+            row.addView(summary, new LinearLayout.LayoutParams(0, -2, 1));
+            String detail = active + " из " + linked.size() + " включено";
+            addText(summary, preset.name(), 16, design.text, true);
+            addText(summary, detail, 13, design.muted, false);
+            summary.setOnClickListener(view -> editPreset(preset, target));
+            summary.setFocusable(true);
+            summary.setContentDescription("Изменить папку «" + preset.name() + "»");
+            Switch control = new Switch(this);
+            control.setContentDescription("Папка «" + preset.name() + "»");
+            control.setChecked(!linked.isEmpty() && active == linked.size());
+            control.setEnabled(!linked.isEmpty() && !applyingPresets.contains(preset.id()));
+            control.setMinHeight(dp(44));
+            control.setThumbTintList(ColorStateList.valueOf(design.surface));
+            control.setTrackTintList(new ColorStateList(new int[][]{new int[]{android.R.attr.state_checked}, new int[0]},
+                    new int[]{design.accent, design.muted}));
+            control.setOnCheckedChangeListener((view, enabled) -> {
+                if (!applyingPresets.add(preset.id())) return;
+                control.setEnabled(false);
+                AlarmPreset.apply(roomRef(), preset.id(), uid, enabled).addOnCompleteListener(result -> {
+                    applyingPresets.remove(preset.id());
+                    requestAlarmRender();
+                    if (!result.isSuccessful()) tell("Не удалось переключить папку. Проверьте сеть.");
+                    else if (result.getResult() == 0) tell("В папке больше нет доступных будильников.");
+                });
+            });
+            row.addView(control, new LinearLayout.LayoutParams(-2, -2));
+        }
+    }
+
+    private List<Schedule> presetAlarms(List<Schedule> source, String target) {
+        List<Schedule> eligible = new ArrayList<>();
+        List<String> people = members();
+        for (Schedule alarm : source) {
+            if (!Schedule.LEGACY.equals(alarm.id()) && target.equals(AlarmPreset.targetOf(alarm, people))) eligible.add(alarm);
+        }
+        eligible.sort(Comparator.comparing(alarm -> Design.formatTime(alarm.at())));
+        return eligible;
+    }
+
+    private void editPreset(AlarmPreset preset, String target) {
+        LinearLayout body = column();
+        EditText name = input("Название папки", 40, 1);
+        if (preset != null) name.setText(preset.name());
+        body.addView(name);
+        addText(body, "Выберите будильники для папки. Они останутся в основном списке.", 13, design.muted, false);
+        LinearLayout choices = column();
+        Map<String, CheckBox> controls = new LinkedHashMap<>();
+        for (Schedule alarm : presetAlarms(allAlarms(), target)) {
+            CheckBox check = checkbox(Design.formatTime(alarm.at()) + "  ·  " + alarm.title(),
+                    preset != null && preset.alarmIds().contains(alarm.id()));
+            choices.addView(check);
+            controls.put(alarm.id(), check);
+        }
+        if (controls.isEmpty()) addText(choices, "В этом разделе пока нет будильников.", 13, design.muted, false);
+        ScrollView list = new ScrollView(this);
+        list.addView(choices);
+        body.addView(list, new LinearLayout.LayoutParams(-1, dp(Math.min(240, Math.max(50, controls.size() * 48)))));
+        var collection = roomRef().collection("alarmPresets");
+        var editor = customPrompt(preset == null ? "Новая папка будильников" : "Папка будильников", body, "Сохранить", window -> {
+            String title = name.getText().toString().trim();
+            if (title.isEmpty()) { name.setError("Введите название"); return; }
+            List<String> ids = new ArrayList<>();
+            for (var entry : controls.entrySet()) if (entry.getValue().isChecked()) ids.add(entry.getKey());
+            if (ids.size() > AlarmPreset.LIMIT) { tell("До 50 будильников в папке."); return; }
+            var reference = preset == null ? collection.document() : collection.document(preset.id());
+            var fields = new AlarmPreset(reference.getId(), title, target, ids).fields();
+            var write = preset == null ? reference.set(fields) : reference.update(fields);
+            write.addOnFailureListener(error -> tell("Не удалось сохранить папку."));
+            window.dismiss();
+        });
+        if (preset != null) button(body, "Удалить папку", false, () -> {
+            customPrompt("Удалить папку?", text("Будильники останутся в списке.", 15, design.text, false),
+                    "Удалить", notice -> collection.document(preset.id()).delete().addOnSuccessListener(result -> {
+                        notice.dismiss();
+                        editor.dismiss();
+                    }).addOnFailureListener(error -> tell("Не удалось удалить папку.")));
+        });
     }
 
     private void setAlarmVisibility(int value){
@@ -1198,6 +1352,7 @@ public final class MainActivity extends Activity {
         long now = System.currentTimeMillis();
         ZoneId zone = ZoneId.systemDefault();
         List<Schedule> all = allAlarms();
+        if (presetPanel != null) renderPresets(all, now);
         if (nextAlarmPanel != null) {
             refreshUpcomingAlarm(all, now);
             all.removeIf(alarm -> !"both".equals(alarm.target()) && !mine(alarm));
@@ -1673,12 +1828,7 @@ public final class MainActivity extends Activity {
     }
 
     private Schedule switchAlarm(Schedule alarm,boolean enabled){
-        if(!enabled || alarm.days()!=0 || alarm.at()>System.currentTimeMillis())return revised(alarm,0,enabled);
-        ZoneId zone=alarm.timeZone();
-        java.time.LocalTime time=Instant.ofEpochMilli(alarm.at()).atZone(zone).toLocalTime();
-        long next=Schedule.upcomingAt(ZonedDateTime.now(zone),time).toInstant().toEpochMilli();
-        return new Schedule(alarm.id(),alarm.title(),next,0,zone.getId(),0,true,
-                UUID.randomUUID().toString(),uid,false,resolved(alarm));
+        return alarm.withEnabled(enabled, uid, resolved(alarm), System.currentTimeMillis());
     }
 
     private Schedule revised(Schedule alarm,long skip,boolean enabled){

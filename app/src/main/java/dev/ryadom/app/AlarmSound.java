@@ -35,7 +35,7 @@ public final class AlarmSound extends Service {
         String version = intent.getStringExtra("version");
         if (id != null && version != null) ACTIVE.put(id, version);
         android.content.SharedPreferences preferences = AlarmReceiver.preferences(this);
-        if (android.os.Build.VERSION.SDK_INT >= 28 && preferences.getBoolean("endMobileCall", false)
+        if (!WakeRequest.isWake(id) && android.os.Build.VERSION.SDK_INT >= 28 && preferences.getBoolean("endMobileCall", false)
                 && checkSelfPermission(android.Manifest.permission.ANSWER_PHONE_CALLS)
                 == android.content.pm.PackageManager.PERMISSION_GRANTED) {
             try { getSystemService(android.telecom.TelecomManager.class).endCall(); }
@@ -60,7 +60,7 @@ public final class AlarmSound extends Service {
         PendingIntent ringingScreen=PendingIntent.getActivity(this,31,
             new Intent(this,RingingActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TOP),
             PendingIntent.FLAG_IMMUTABLE);
-        Notification notification = new Notification.Builder(this, "shared_alarm")
+        Notification.Builder notification = new Notification.Builder(this, "shared_alarm")
                 .setFullScreenIntent(ringingScreen,true)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setContentTitle(title == null ? "Пора вставать" : title)
@@ -69,10 +69,10 @@ public final class AlarmSound extends Service {
                 .setContentIntent(ringingScreen)
                 .setCategory(Notification.CATEGORY_ALARM)
                 .setOngoing(true)
-                .addAction(new Notification.Action.Builder(null, "Выключить", stop).build())
-                .addAction(new Notification.Action.Builder(null, "Отложить на " + snoozeMinutes + " мин", snooze).build())
-                .build();
-        startForeground(20, notification);
+                .addAction(new Notification.Action.Builder(null, "Выключить", stop).build());
+        if (canSnooze()) notification.addAction(
+                new Notification.Action.Builder(null, "Отложить на " + snoozeMinutes + " мин", snooze).build());
+        startForeground(20, notification.build());
         if (player == null) {
             player = new MediaPlayer();
             player.setAudioAttributes(new AudioAttributes.Builder()
@@ -108,6 +108,7 @@ public final class AlarmSound extends Service {
     }
 
     static boolean ringing() { return !ACTIVE.isEmpty(); }
+    static boolean canSnooze() { return ACTIVE.keySet().stream().anyMatch(id -> !WakeRequest.isWake(id)); }
 
     static void stopAlarm(android.content.Context context, String id) {
         if (ACTIVE.remove(id) != null && ACTIVE.isEmpty()) {
@@ -127,6 +128,7 @@ public final class AlarmSound extends Service {
         var app = context.getApplicationContext();
         String room = AlarmReceiver.preferences(app).getString("room", "");
         Map<String, String> ringing = new LinkedHashMap<>(ACTIVE);
+        ringing.keySet().removeIf(WakeRequest::isWake);
         ACTIVE.clear();
         app.stopService(new Intent(app, AlarmSound.class));
         LocalAlarms.runCallback(() -> {

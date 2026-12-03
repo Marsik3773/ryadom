@@ -36,7 +36,7 @@ public final class RingingActivity extends Activity {
         title.setTextSize(22);title.setTextColor(design.text);title.setGravity(Gravity.CENTER);page.addView(title);
         control(page,"Остановить",design.accent,design.surface,()->stop(false));
         int minutes=AlarmReceiver.preferences(this).getInt("snoozeMinutes",5);
-        control(page,"Отложить на "+minutes+" мин",design.soft,design.text,()->stop(true));
+        if (AlarmSound.canSnooze()) control(page,"Отложить на "+minutes+" мин",design.soft,design.text,()->stop(true));
         setContentView(page);handler.post(check);
     }
 
