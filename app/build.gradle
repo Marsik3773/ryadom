@@ -3,7 +3,24 @@ plugins {
     id 'com.google.gms.google-services' version '4.4.4'
 }
 
+// Keep signing material outside the checkout. The installed app uses the original
+// Android debug credential, so reuse the Android plugin's defaults for this file.
+def ryadomStore = file(providers.environmentVariable('RYADOM_KEYSTORE_PATH')
+        .getOrElse(System.getProperty('user.home') + '/.config/ryadom/Ryadom-debug.keystore'))
+def expectedCertificate = '19ad1ca676f9799ab57966f87629557b0882e9ae72e513a7cd78112625ce8960'
+
 android {
+    signingConfigs {
+        ryadom {
+            initWith signingConfigs.debug
+            storeFile = ryadomStore
+            storeType = 'PKCS12'
+        }
+    }
+    buildTypes {
+        debug { signingConfig = signingConfigs.ryadom }
+        release { signingConfig = signingConfigs.ryadom }
+    }
     namespace 'dev.ryadom.app'
     compileSdk 36
     defaultConfig {
@@ -16,6 +33,30 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+def signer = android.signingConfigs.ryadom
+def signingAlias = signer.keyAlias
+def signingPassword = signer.storePassword
+def verifySigningKey = tasks.register('verifyRyadomSigningKey') {
+    doLast {
+        if (!ryadomStore.isFile()) {
+            throw new GradleException('Missing Ryadom-debug.keystore. Set RYADOM_KEYSTORE_PATH to the original keystore.')
+        }
+        def store = java.security.KeyStore.getInstance('PKCS12')
+        ryadomStore.withInputStream { stream -> store.load(stream, signingPassword.toCharArray()) }
+        def cert = store.getCertificate(signingAlias)
+        if (!store.isKeyEntry(signingAlias) || cert == null ||
+                java.security.MessageDigest.getInstance('SHA-256').digest(cert.encoded).encodeHex().toString() != expectedCertificate) {
+            throw new GradleException('Signing certificate does not match the installed Ryadom app.')
+        }
+    }
+}
+
+tasks.configureEach {
+    if (name in ['validateSigningDebug', 'validateSigningRelease', 'packageDebug', 'packageRelease']) {
+        dependsOn verifySigningKey
     }
 }
 
