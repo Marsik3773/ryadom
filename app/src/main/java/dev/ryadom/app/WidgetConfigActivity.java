@@ -4,7 +4,7 @@ import android.app.Activity;
 import android.appwidget.AppWidgetManager;
 import android.content.Intent;
 import android.os.Bundle;
-import android.view.View;
+import android.widget.ImageButton;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -38,13 +38,28 @@ public final class WidgetConfigActivity extends Activity {
         ScrollView scroll=new ScrollView(this);
         rows=new LinearLayout(this);rows.setOrientation(LinearLayout.VERTICAL);
         int padding=dp(20);rows.setPadding(padding,padding,padding,padding);rows.setBackgroundColor(design.background);
-        scroll.setBackgroundColor(design.background);scroll.addView(rows);setContentView(scroll);
+        scroll.setBackgroundColor(design.background);scroll.addView(rows);
+        design.applyInsets(getWindow(), scroll);
+        setContentView(scroll);
         getWindow().setStatusBarColor(design.background);getWindow().setNavigationBarColor(design.background);
         TextView heading=new TextView(this);
         heading.setText(kind==TodayWidget.Kind.PHOTO?"Выберите заметку с фото":
             kind==TodayWidget.Kind.GROUP?"Чьи будильники показать":"Выберите папку");
         heading.setTextColor(design.text);heading.setTextSize(22);heading.setTypeface(design.title);
-        rows.addView(heading);
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        bar.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+        ImageButton close = new ImageButton(this);
+        close.setImageResource(R.drawable.ic_close);
+        close.setColorFilter(design.text);
+        close.setContentDescription("Закрыть");
+        var background = new android.graphics.drawable.GradientDrawable();
+        background.setColor(design.soft);
+        background.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        close.setBackground(background);
+        close.setOnClickListener(view -> finish());
+        bar.addView(close, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        rows.addView(bar);
         if(room.isEmpty()||FirebaseAuth.getInstance().getCurrentUser()==null){
             message("Сначала войдите в группу в приложении «Рядом»");return;
         }
@@ -90,7 +105,7 @@ public final class WidgetConfigActivity extends Activity {
 
     private void option(String title,String target){
         Button button=new Button(this);
-        button.setText(title);button.setTextColor(design.text);button.setAllCaps(false);button.setGravity(android.view.Gravity.START|android.view.Gravity.CENTER_VERTICAL);
+        button.setTypeface(design.body);button.setText(title);button.setTextColor(design.text);button.setAllCaps(false);button.setGravity(android.view.Gravity.START|android.view.Gravity.CENTER_VERTICAL);
         button.setMaxLines(2);button.setEllipsize(android.text.TextUtils.TruncateAt.END);
         button.setPadding(dp(14),0,dp(14),0);
         var surface=new android.graphics.drawable.GradientDrawable();

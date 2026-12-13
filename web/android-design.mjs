@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 
 const designPath = '../app/src/main/java/dev/ryadom/app/Design.java';
 const activityPath = '../app/src/main/java/dev/ryadom/app/MainActivity.java';
-const symbols = ['brand', 'today', 'alarm', 'notes', 'settings', 'add', 'archive', 'close'];
+const symbols = ['brand', 'today', 'alarm', 'notes', 'settings', 'add', 'archive', 'close', 'wake', 'folder'];
 
 function declaration(java, name) {
   const result = java.match(new RegExp(String.raw`\b${name}\s*=\s*\{([\s\S]*?)\};`));

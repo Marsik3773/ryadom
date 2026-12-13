@@ -34,7 +34,7 @@ export function createAppearance(design) {
     root.style.setProperty('--clock-font', style === 2 ? 'plex' : selected.font);
     root.style.setProperty('--title-weight', String(selected.weight));
     root.style.setProperty('--clock-weight', String(style === 2 ? 500 : selected.weight));
-    root.style.setProperty('--bold', style === 5 ? '580' : '700');
+    root.style.setProperty('--bold', style === 5 ? '620' : '700');
     document.querySelector('meta[name=theme-color]').content = '#' + colors[0];
   }
 
