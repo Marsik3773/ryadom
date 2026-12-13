@@ -8,7 +8,21 @@ Android-приложение для общих будильников и зам�
 
 ## Сборка
 
-Используйте Android Studio или Gradle Wrapper с Android SDK 36. Из корня проекта запустите `gradlew.bat :app:assembleDebug` на Windows или `./gradlew :app:assembleDebug` на Linux и macOS. APK появится в `app/build/outputs/apk/debug/`.
+Сборки Android для установки поверх предыдущих версий используют один сертификат. Для локальной сборки укажите полный путь к исходному файлу через переменную окружения `RYADOM_KEYSTORE_PATH` или положите его в `~/.config/ryadom/Ryadom-debug.keystore` в домашнем каталоге. Gradle проверяет отпечаток сертификата до подписания debug и release. Не добавляйте ключ в Git и не создавайте ему замену для выпуска обновления.
+
+Используйте JDK 21 и Android SDK 36. Запустите `gradlew.bat :app:testDebugUnitTest :app:assembleRelease` на Windows или `./gradlew :app:testDebugUnitTest :app:assembleRelease` на Linux и macOS. Подписанный файл появится в `app/build/outputs/apk/release/app-release.apk`. Для запуска одних модульных тестов ключ не нужен.
+
+### Сборка в GitHub Actions
+
+Владелец репозитория один раз настраивает секрет `RYADOM_KEYSTORE_BASE64`. В PowerShell из папки с исходным ключом выполните команду с [GitHub CLI](https://cli.github.com/) после входа через `gh auth login`.
+
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path .\Ryadom-debug.keystore).Path)) | gh secret set RYADOM_KEYSTORE_BASE64 --repo Marsik3773/ryadom
+```
+
+Команда передаёт ключ напрямую в GitHub CLI. Не публикуйте строку Base64. Сохраните резервную копию файла отдельно.
+
+В **Actions → Signed Android APK → Run workflow** выберите `main`. По умолчанию результат доступен в артефакте `signed-apk`. Для публикации новой версии увеличьте `versionCode` и `versionName` и установите флажок создания релиза. Запускайте сборку только с проверенными изменениями.
 
 Проект использует Firebase Authentication и Cloud Firestore. Правила Firestore находятся в `firestore.rules`.
 

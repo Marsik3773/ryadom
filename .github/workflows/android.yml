@@ -1,0 +1,77 @@
+name: Signed Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Create a GitHub release for this version
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.apk.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Test and sign
+        shell: bash
+        env:
+          RYADOM_KEYSTORE_BASE64: ${{ secrets.RYADOM_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$RYADOM_KEYSTORE_BASE64" ]]; then
+            echo "::error::Set the RYADOM_KEYSTORE_BASE64 repository secret. See README.md."
+            exit 1
+          fi
+          umask 077
+          export RYADOM_KEYSTORE_PATH="$(mktemp "$RUNNER_TEMP/ryadom.XXXXXXXX")"
+          trap 'rm -f "$RYADOM_KEYSTORE_PATH"' EXIT
+          printf '%s' "$RYADOM_KEYSTORE_BASE64" | base64 --decode > "$RYADOM_KEYSTORE_PATH"
+          unset RYADOM_KEYSTORE_BASE64
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
+      - name: Verify the signed APK
+        id: apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd app/build/outputs/apk/release
+          version="$(jq -er '.elements[0].versionName' output-metadata.json)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs app-release.apk
+          cp app-release.apk "$GITHUB_WORKSPACE/Ryadom-$version.apk"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-apk
+          path: Ryadom-*.apk
+          if-no-files-found: error
+
+  publish:
+    if: inputs.publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-apk
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          gh release create "v$VERSION" "Ryadom-$VERSION.apk" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "Рядом $VERSION" --generate-notes
