@@ -85,6 +85,15 @@ function iconButton(glyph, label, action, style = '') {
   control.append(icon(glyph));
   return control;
 }
+const guestSettings = iconButton('settings', 'Настройки', () => navigate('settings'), 'close-button');
+const guestClose = iconButton('close', 'Закрыть настройки', () => navigate('today'), 'close-button');
+guestSettings.hidden = guestClose.hidden = true;
+$('account').before(guestSettings, guestClose);
+const wakeButton = button('Разбудить', showWakePicker, 'wake-button');
+wakeButton.prepend(icon('wake'));
+wakeButton.hidden = true;
+wakeButton.setAttribute('aria-haspopup', 'dialog');
+$('account').before(wakeButton);
 $('brand').prepend(icon('brand'));
 $('brand').addEventListener('click', event => {
   event.preventDefault();
@@ -94,6 +103,7 @@ window.addEventListener('ryadom-appearance-change', render);
 
 function toast(message) {
   const element = $('toast');
+  (dialog.open ? dialog : document.body).append(element);
   element.textContent = message;
   element.hidden = false;
   clearTimeout(toastTimer);
@@ -250,22 +260,40 @@ onAuthStateChanged(auth, current => {
   render();
 });
 
+dialog.addEventListener('close', () => {
+  if (!dialog.open) document.body.append($('toast'));
+});
+
+function confirmDelete(message) {
+  const prompt = node('dialog', 'confirmation');
+  prompt.setAttribute('aria-label', message);
+  const cancel = button('Отмена', () => prompt.close());
+  const remove = button('Удалить', () => prompt.close('delete'), 'danger solid');
+  const controls = node('div', 'actions');
+  controls.append(cancel, remove);
+  prompt.append(node('h2', '', message), controls);
+  document.body.append(prompt);
+  prompt.showModal();
+  return new Promise(resolve => prompt.addEventListener('close', () => {
+    prompt.remove();
+    resolve(prompt.returnValue === 'delete');
+  }, { once: true }));
+}
+
 function showDialog(title, draw, save) {
+  document.body.append($('toast'));
   dialog.replaceChildren();
+  dialog.scrollTop = 0;
   dialog.className = save?.layout || '';
   const heading = node('h2', '', title);
   heading.id = 'dialog-title';
   const form = node('form', 'fields');
-  if (save?.layout) {
-    const top = node('div', 'editor-top');
-    top.append(iconButton('close', 'Закрыть', () => dialog.close()), heading);
-    form.append(top);
-  } else {
-    form.append(heading);
-  }
+  const top = node('div', 'editor-top');
+  top.append(heading, iconButton('close', 'Закрыть', () => dialog.close(), 'close-button'));
+  form.append(top);
   draw(form);
   const controls = node('div', 'actions');
-  if (!save?.layout) controls.append(button(save ? 'Отмена' : 'Готово', () => dialog.close(), 'quiet'));
+
   if (save) {
     const submit = node('button', 'button primary', save.label || 'Сохранить');
     submit.type = 'submit';
@@ -279,7 +307,7 @@ function showDialog(title, draw, save) {
       if (submit.disabled) return;
       submit.disabled = true;
       errorText.hidden = true;
-      try { await save.run(form, event.submitter); dialog.close(); }
+      try { await save.run(form, event.submitter); if (form.isConnected) dialog.close(); }
       catch (error) {
         errorText.textContent = error.messageCode || save.error || 'Не удалось сохранить. Проверьте интернет и доступ к группе.';
         errorText.hidden = false;
@@ -288,9 +316,10 @@ function showDialog(title, draw, save) {
       finally { submit.disabled = false; }
     });
   }
-  form.append(controls);
+  if (save) form.append(controls);
   dialog.append(form);
   if (!dialog.open) dialog.showModal();
+  top.querySelector('button').focus({ preventScroll: true });
 }
 function field(parent, label, name, value, options = {}) {
   const wrapper = node('label', 'field');
@@ -358,20 +387,8 @@ function groupDialog() {
 manageGroup.addEventListener('click', () => {
   if (!room) return;
   showDialog('Участники', form => {
-    const participants = node('ul');
-    room.members.forEach(uid => {
-      const item = node('li', 'member');
-      const photo = profiles.get(uid)?.photo;
-      if (/^[A-Za-z0-9+/=]+$/.test(photo || '')) {
-        const avatar = node('img', 'avatar');
-        avatar.src = 'data:image/jpeg;base64,' + photo;
-        avatar.alt = '';
-        item.append(avatar);
-      }
-      item.append(node('span', '', memberName(uid)));
-      if (uid !== user.uid) item.append(button('Разбудить', control => sendWake(uid, control)));
-      participants.append(item);
-    });
+    const participants = node('ul', 'people');
+    room.members.forEach(uid => participants.append(personRow(uid, false)));
     form.append(participants);
     const code = field(form, 'Код приглашения', 'code', roomId);
     code.readOnly = true;
@@ -391,12 +408,19 @@ function openProfile() {
     await setDoc(doc(collectionIn('profiles'), user.uid), { name, avatar: profiles.get(user.uid)?.avatar || '●' }, { merge: true });
   } })));
   form.append(button('Уведомления в браузере', enableNotifications, 'quiet'));
-  form.append(button('Выйти', action(async () => { await signOut(auth); dialog.close(); }), 'quiet'));
+  form.append(button('Выйти', action(async () => { await signOut(auth); dialog.close(); }), 'danger'));
   });
 }
 
-function header(title) {
-  main.append(node('h1', '', title));
+function header(title, addLabel, add) {
+  const heading = node('h1', '', title);
+  if (!add) {
+    main.append(heading);
+    return;
+  }
+  const row = node('div', 'page-heading');
+  row.append(heading, iconButton('add', addLabel, add, 'page-add primary'));
+  main.append(row);
 }
 
 function addSection(title, label, add) {
@@ -429,12 +453,16 @@ const tabs = Object.fromEntries(Object.entries(views).map(([id, [label, symbol]]
 
 function render() {
   const signInRequired = !user && view !== 'settings';
+  $('tabs').hidden = !user;
+  guestSettings.hidden = !signInRequired;
+  guestClose.hidden = !!user || view !== 'settings';
   $('gate').hidden = !signInRequired;
   $('layout').hidden = signInRequired;
   for (const [id, tab] of Object.entries(tabs)) {
     if (id === view) tab.setAttribute('aria-current', 'page');
     else tab.removeAttribute('aria-current');
   }
+  wakeButton.hidden = !room || !user || !room.members.some(id => id !== user.uid);
   const profile = $('account');
   profile.hidden = !user;
   if (user) {
@@ -449,8 +477,8 @@ function render() {
         avatar.alt = '';
         profile.replaceChildren(avatar);
       }
-    } else if (image || profile.textContent !== (current?.avatar || '●')) {
-      profile.textContent = current?.avatar || '●';
+    } else {
+      profile.textContent = avatarLabel(current, user.displayName || user.email || 'Я');
     }
   }
   manageGroup.disabled = !room;
@@ -534,8 +562,7 @@ function renderToday() {
   const date = fullDate.format(now);
   main.append(node('p', 'screen-date secondary', date[0].toUpperCase() + date.slice(1)));
   header('Сегодня');
-  const wake = wakeControl();
-  if (wake) main.append(wake);
+
   const alarms = activities();
   let nearest;
   for (const alarm of alarms) {
@@ -545,15 +572,17 @@ function renderToday() {
   }
   if (nearest) main.append(alarmCard(nearest.alarm, true, nearest.at));
   else {
-    const empty = node('section', 'card');
-    empty.append(node('h2', '', 'Общий будильник'),
+    const empty = node('section', 'card empty-alarm');
+    empty.append(node('h2', '', 'Ближайший будильник'),
       node('p', 'secondary', 'На ближайшее время ничего не запланировано'),
       button('Поставить будильник', () => editAlarm(), 'primary full'));
     main.append(empty);
   }
-  const alarmSection = addSection('Будильники', 'Добавить будильник', () => editAlarm());
-  alarms.filter(scheduleForMe).sort(byClockTime).slice(0, 3)
-    .forEach(alarm => alarmSection.append(alarmCard(alarm)));
+  const todayAlarms = alarms.filter(scheduleForMe).sort(byClockTime).slice(0, 3);
+  if (todayAlarms.length) {
+    const alarmSection = addSection('Будильники', 'Добавить будильник', () => editAlarm());
+    todayAlarms.forEach(alarm => alarmSection.append(alarmCard(alarm)));
+  }
   const section = addSection('Общие заметки', 'Добавить заметку', () => editNote());
   const start = new Date(now);
   start.setHours(0, 0, 0, 0);
@@ -589,8 +618,9 @@ function noteCard(note, showItems = true) {
   const title = node('div', 'note-title');
   const complete = checkbox('', note.done, input => {
     patchNote(note, { done: input.checked }).catch(error => report(error));
-  }).firstChild;
-  complete.setAttribute('aria-label', 'Отметить заметку «' + note.text + '»');
+  });
+  complete.classList.add('note-complete');
+  complete.firstChild.setAttribute('aria-label', 'Отметить заметку «' + note.text + '»');
   const edit = button(note.text, () => editNote(note), 'note-text' + (note.done ? ' done' : ''));
   title.append(complete, edit);
   if (showItems) title.append(iconButton('archive', note.archived ? 'Вернуть из архива' : 'В архив',
@@ -622,7 +652,14 @@ function noteCard(note, showItems = true) {
   return card;
 }
 function renderNotes() {
-  header('Заметки');
+  header('Заметки', 'Добавить заметку', () => {
+    if (archived) {
+      archived = false;
+      folder = '*';
+      render();
+    }
+    editNote();
+  });
   const bar = node('div', 'folder-bar');
   const folderChip = (label, id, inArchive = false) => {
     const chip = button(label, () => {
@@ -648,7 +685,7 @@ function renderNotes() {
   searchField.setAttribute('aria-label', 'Найти заметку');
   searchField.value = search;
   const results = node('div', 'stack note-list');
-  main.append(searchField, results, iconButton('add', 'Добавить заметку', () => editNote(), 'floating-add primary'));
+  main.append(searchField, results);
   function update() {
     results.replaceChildren();
     const term = search.trim().toLocaleLowerCase('ru');
@@ -696,7 +733,7 @@ function editNote(note) {
     pin.firstChild.name = 'pinned';
     form.append(pin);
     if (note) form.append(button('Удалить заметку', action(async () => {
-      if (!confirm('Удалить заметку для всей группы?')) return;
+      if (!await confirmDelete('Удалить заметку для всей группы?')) return;
       await deleteDoc(noteReference(note));
       dialog.close();
     }), 'danger'));
@@ -743,38 +780,81 @@ function editNote(note) {
 const wakeLifetime = 45000;
 const presetLimit = 50;
 
-function wakeControl(preferred = '') {
-  const others = room.members.filter(id => id !== user.uid);
-  if (!others.length) return null;
-  const direct = others.includes(preferred) ? preferred : others.length === 1 ? others[0] : '';
-  return button(direct ? 'Разбудить · ' + memberName(direct) : 'Разбудить участника', control => {
-    if (direct) sendWake(direct, control);
-    else showDialog('Кого разбудить', form => {
-      others.forEach(id => form.append(button(memberName(id), choice => sendWake(id, choice), 'setting-option')));
-    });
+function avatarLabel(profile, fallback) {
+  if (profile?.avatar && profile.avatar !== '●') return profile.avatar;
+  return Array.from(profile?.name?.trim() || fallback.trim() || 'Я')[0].toLocaleUpperCase('ru');
+}
+
+function personRow(id, wake) {
+  const profile = profiles.get(id);
+  const name = memberName(id);
+  const row = node('li', 'member');
+  if (/^[A-Za-z0-9+/=]+$/.test(profile?.photo || '')) {
+    const avatar = node('img', 'avatar');
+    avatar.src = 'data:image/jpeg;base64,' + profile.photo;
+    avatar.alt = '';
+    row.append(avatar);
+  } else {
+    const avatar = node('span', 'avatar', avatarLabel(profile, name));
+    avatar.setAttribute('aria-hidden', 'true');
+    row.append(avatar);
+  }
+  const info = node('div', 'person-info');
+  info.append(node('strong', '', name));
+  const now = Date.now();
+  const zone = id === user.uid ? deviceZone() : profile?.zone;
+  const offset = offsetLabel(now, zone);
+  if (offset !== '—') info.append(node('small', 'secondary', localDateTime(now, zone).slice(11) + ' · ' + offset));
+  row.append(info);
+  if (wake) {
+    const group = roomId;
+    const send = button('Разбудить', () => {
+      if (group !== roomId || !room?.members.includes(id)) {
+        dialog.close();
+        toast('Участник больше недоступен.');
+        return;
+      }
+      dialog.close();
+      sendWake(id);
+    }, 'primary');
+    send.setAttribute('aria-label', 'Разбудить · ' + name);
+    send.disabled = sendingWake.has(group + '/' + id);
+    row.append(send);
+  }
+  return row;
+}
+
+function showWakePicker() {
+  if (!room) return;
+  showDialog('Кого разбудить?', form => {
+    const people = node('ul', 'people wake-list');
+    for (const id of room.members) {
+      if (id !== user.uid) people.append(personRow(id, true));
+    }
+    form.append(people);
   });
 }
 
-async function sendWake(id, control) {
+async function sendWake(id) {
   if (!room || user.uid === id || !room.members.includes(id)) return;
   const key = roomId + '/' + id;
   if (sendingWake.has(key)) return;
   sendingWake.add(key);
-  control.disabled = true;
   const reference = doc(roomDoc(), 'wakeRequests', id);
   const sender = user.uid;
+  const name = memberName(id);
   const nonce = crypto.randomUUID();
   try {
     // A write-only transaction cannot leave an offline request queued.
     await runTransaction(db, async transaction => {
       transaction.set(reference, { sender, nonce, sentAt: serverTimestamp() });
     });
-    toast('Сигнал отправлен.');
+    toast('Сигнал отправлен · ' + name);
   } catch {
     toast('Не удалось отправить сигнал. Проверьте сеть или повторите через 15 секунд.');
   } finally {
     sendingWake.delete(key);
-    control.disabled = false;
+    if (dialog.open && dialog.querySelector('.wake-list') && room) showWakePicker();
   }
 }
 
@@ -833,7 +913,7 @@ function renderPresets(scope) {
     control.checked = linked.length > 0 && active === linked.length;
     control.disabled = !linked.length || applyingPresets.has(preset.id);
     control.addEventListener('change', () => applyPreset(preset, control.checked, control));
-    card.append(edit, control);
+    card.append(icon('folder'), edit, control);
     section.append(card);
   }
   main.append(section);
@@ -893,7 +973,7 @@ function editPreset(scope, preset) {
     if (!eligible.length) links.append(node('p', 'secondary', 'В этом разделе пока нет будильников.'));
     form.append(links);
     if (preset) form.append(button('Удалить папку', action(async () => {
-      if (!confirm('Удалить папку? Будильники останутся в списке.')) return;
+      if (!await confirmDelete('Удалить папку? Будильники останутся в списке.')) return;
       await deleteDoc(presetReference(preset.id));
       dialog.close();
     }), 'danger'));
@@ -913,7 +993,7 @@ function byClockTime(a, b) {
 }
 
 function renderAlarms() {
-  header('Будильники');
+  header('Будильники', 'Добавить будильник', () => editAlarm());
   const tabs = node('div', 'alarm-tabs');
   const partners = room.members.filter(id => id !== user.uid);
   const otherLabel = chosenMember && partners.includes(chosenMember) ? memberName(chosenMember) :
@@ -939,12 +1019,11 @@ function renderAlarms() {
     tabs.append(item);
   }
   main.append(tabs);
-  const wake = wakeControl(alarmRecipient === 'others' ? chosenMember || partners[0] : '');
-  if (wake) main.append(wake);
+
   const scope = alarmRecipient === 'both' ? 'both' : alarmRecipient === 'mine' ? user.uid : chosenMember;
   if (scope && (scope === 'both' || room.members.includes(scope))) renderPresets(scope);
-  if (window.Notification?.permission !== 'granted') {
-    main.append(button('Разрешить уведомления в браузере', enableNotifications));
+  if (window.Notification?.permission === 'default') {
+    main.append(button('Разрешить уведомления в браузере', enableNotifications, 'permission full'));
   }
   const toolbar = node('div', 'alarm-filter');
   const filter = node('select');
@@ -964,7 +1043,7 @@ function renderAlarms() {
   }).sort(byClockTime);
   if (selected.length) selected.forEach(alarm => list.append(alarmCard(alarm)));
   else list.append(placeholder('Здесь пока нет будильников'));
-  main.append(list, iconButton('add', 'Добавить будильник', () => editAlarm(), 'floating-add primary'));
+  main.append(list);
 }
 
 function clockDial(at) {
@@ -995,7 +1074,7 @@ function alarmCard(alarm, hero = false, occurrence = nextAlarm(alarm)) {
   edit.setAttribute('aria-label', 'Изменить будильник «' + alarm.title + '»');
   if (hero) {
     const heading = node('span', 'alarm-hero-heading');
-    heading.append(node('span', '', 'БЛИЖАЙШИЙ БУДИЛЬНИК'), clockDial(at));
+    heading.append(node('span', '', 'Ближайший будильник'));
     edit.append(heading);
   }
   const timeRow = node('span', 'alarm-time-row');
@@ -1009,16 +1088,19 @@ function alarmCard(alarm, hero = false, occurrence = nextAlarm(alarm)) {
       node('strong', '', offsetLabel(at, id === user.uid ? deviceZone() : profiles.get(id)?.zone)));
     zones.append(row);
   }
-  timeRow.append(zones);
+  if (hero) timeRow.append(clockDial(at));
+  else timeRow.append(zones);
   const days = weekdays.filter((_, index) => alarm.days & (1 << index));
   const minutes = Math.max(1, Math.ceil((at - Date.now()) / 60000));
   const hours = Math.floor(minutes / 60);
   const remaining = hours >= 24 ? Math.floor(hours / 24) + ' д' :
     hours ? hours + ' ч' + (minutes % 60 ? ' ' + minutes % 60 + ' мин' : '') : minutes + ' мин';
-  const subtitle = occurrence ? 'Через ' + remaining : days.length ? days.join(', ') : 'Однократно';
+  let subtitle = days.length ? days.join(', ') : 'Однократно';
+  if (alarm.days === 127) subtitle = 'Каждый день';
+  if (alarm.days === 31) subtitle = 'Будни';
+  if (occurrence) subtitle = 'Через ' + remaining;
   edit.append(timeRow, node('span', 'alarm-subtitle', subtitle + '  ·  ' + alarm.title));
-  if (hero) edit.append(node('span', 'alarm-target', target === 'both' ? 'Всем' : target === user.uid ? 'Мне' :
-    target ? memberName(target) : 'Будущему участнику'));
+  if (hero) edit.append(zones);
   card.append(edit);
   if (!hero) {
     const control = node('input', 'alarm-switch');
@@ -1164,7 +1246,7 @@ function editAlarm(alarm) {
       ...room.members.filter(id => id !== user.uid).map(id => [id, memberName(id)]),
       ...(currentTarget === 'other' || room.members.length === 1 ? [['other', 'Будущему участнику']] : [])], currentTarget);
     if (alarm) form.append(button('Удалить будильник', action(async () => {
-      if (!confirm('Удалить будильник для всей группы?')) return;
+      if (!await confirmDelete('Удалить будильник для всей группы?')) return;
       if (alarm.id === 'legacy') {
         const reference = roomDoc();
         await runTransaction(db, async transaction => {

@@ -127,7 +127,6 @@ public final class MainActivity extends Activity {
     private int alarmFilter = 0;
     private final Set<String> selectedAlarms = new LinkedHashSet<>();
     private final Set<String> selectedNotes = new LinkedHashSet<>();
-    private FrameLayout stage;
     private final Map<String, DocumentSnapshot> profiles = new HashMap<>(), folders = new java.util.TreeMap<>();
     private String folderFilter = "*", personFilter = "", noteQuery = "";
     private int alarmVisibility;
@@ -233,7 +232,7 @@ public final class MainActivity extends Activity {
         content = column();
         scroll.addView(content);
         root.addView(header);
-        stage = new FrameLayout(this); stage.addView(scroll); root.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         root.addView(navigation);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
@@ -523,6 +522,23 @@ public final class MainActivity extends Activity {
         render(true);
     }
 
+    private void addMemberAvatar(LinearLayout row, String id) {
+        var image = photoBitmap(profilePhoto(id));
+        View avatar;
+        if (image != null) {
+            avatar = avatarView(image, profileName(id), null);
+        } else {
+            TextView initial = text(profileAvatar(id), 16, design.accent, true);
+            initial.setGravity(Gravity.CENTER);
+            initial.setBackground(shape(design.soft, 20, 0));
+            avatar = initial;
+        }
+        avatar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(dp(40), dp(40));
+        size.setMarginEnd(dp(10));
+        row.addView(avatar, size);
+    }
+
     private void showMembers(){
         List<String> ids=members();
         if(ids.isEmpty())return;
@@ -530,23 +546,21 @@ public final class MainActivity extends Activity {
         LinearLayout list=column();
         for(String id:ids){
             LinearLayout item=row();
-            var image=photoBitmap(profilePhoto(id));
-            if(image!=null)item.addView(avatarView(image,profileName(id),null),new LinearLayout.LayoutParams(dp(32),dp(32)));
+            addMemberAvatar(item, id);
             String suffix=id.equals(ids.get(0))?" · Владелец":"";
             item.addView(text(profileName(id)+(id.equals(uid)?" (вы)":"")+suffix,15,design.text,false),
                 new LinearLayout.LayoutParams(0,-2,1));
-            if (!id.equals(uid)) item.addView(smallButton("Разбудить", false, () -> sendWake(id)));
+
             if(owner&&!id.equals(uid))item.addView(smallButton("Исключить",false,()->{
                 customPrompt("Исключить участника?",text(profileName(id),16,design.text,false),"Исключить",window->{
                     roomRef().update("members",FieldValue.arrayRemove(id),"removed",FieldValue.arrayUnion(id))
                         .addOnSuccessListener(x->{window.dismiss();}).addOnFailureListener(e->tell("Не удалось исключить участника"));
                 });
             }));
-            list.addView(item,new LinearLayout.LayoutParams(-1,dp(50)));
+            item.setMinimumHeight(dp(56));
+            list.addView(item,new LinearLayout.LayoutParams(-1,-2));
         }
-        ScrollView scroller=new ScrollView(this);scroller.addView(list);
-        scroller.setLayoutParams(new LinearLayout.LayoutParams(-1,dp(Math.min(350,ids.size()*50))));
-        customPrompt("Участники группы",scroller,"Готово",android.app.Dialog::dismiss);
+        customPrompt("Участники группы", list, null, null);
     }
 
     private void leaveGroup(){
@@ -574,7 +588,12 @@ public final class MainActivity extends Activity {
         int index=members().indexOf(id);
         return index<0?"Участник":"Участник "+(index+1);
     }
-    private String profileAvatar(String id){return profiles.containsKey(id)?Schedule.text(profiles.get(id),"avatar"):"●";}
+    private String profileAvatar(String id) {
+        String avatar = profiles.containsKey(id) ? Schedule.text(profiles.get(id), "avatar") : "";
+        if (!avatar.isEmpty() && !"●".equals(avatar)) return avatar;
+        String name = profileName(id).trim();
+        return name.isEmpty() ? "Я" : name.substring(0, name.offsetByCodePoints(0, 1)).toUpperCase(RU);
+    }
     private String resolved(Schedule a){
         if(!"other".equals(a.target()))return a.target();
         for(String id:members())if(!id.equals(a.author()))return id;
@@ -604,10 +623,13 @@ public final class MainActivity extends Activity {
         ImageView preview=new ImageView(this); preview.setScaleType(ImageView.ScaleType.CENTER_CROP);
         preview.setImageBitmap(photoBitmap(photo[0]));
         LinearLayout body=column();
+        preview.setBackground(shape(design.soft, 40, 0));
+        preview.setClipToOutline(true);
+        preview.setVisibility(preview.getDrawable() == null ? View.GONE : View.VISIBLE);
         body.addView(preview,new LinearLayout.LayoutParams(dp(80),dp(80)));
         body.addView(name);
         body.addView(smallButton("Выбрать фотографию",false,()->{
-            photoReceiver=value->{photo[0]=value;preview.setImageBitmap(photoBitmap(value));};
+            photoReceiver=value->{photo[0]=value;preview.setImageBitmap(photoBitmap(value));preview.setVisibility(View.VISIBLE);};
             startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*")
                     .addCategory(Intent.CATEGORY_OPENABLE),5);
         }));
@@ -682,22 +704,39 @@ public final class MainActivity extends Activity {
         return customPrompt(title,body,action,onAction,false);
     }
     private android.app.Dialog customPrompt(String title, View body, String action, java.util.function.Consumer<android.app.Dialog> onAction,boolean required){
-        android.app.Dialog window=new android.app.Dialog(this);
-        LinearLayout panel=column();panel.setPadding(dp(20),dp(16),dp(20),dp(18));
-        panel.setBackground(shape(design.surface,24,design.line));
-        LinearLayout top=row();top.addView(text(title,21,design.text,true),new LinearLayout.LayoutParams(0,-2,1));
+        android.app.Dialog window = new android.app.Dialog(this);
+        LinearLayout panel = column();
+        panel.setPadding(dp(18), dp(14), dp(18), dp(18));
+        panel.setBackground(shape(design.surface, 24, design.line));
         window.setCancelable(!required);
-        if(!required)top.addView(iconButton(R.drawable.ic_close,"Закрыть",window::dismiss),new LinearLayout.LayoutParams(dp(44),dp(44)));
-        panel.addView(top);panel.addView(body);
-        button(panel,action,true,()->onAction.accept(window));
+        panel.addView(dialogHeader(title, required ? null : window::dismiss));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(body);
+        panel.addView(scroll, new LinearLayout.LayoutParams(-1, -2, 1));
+        if (action != null) button(panel, action, true, () -> onAction.accept(window));
         window.setContentView(panel);
         window.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
-        window.show();window.getWindow().setLayout(Math.min(getResources().getDisplayMetrics().widthPixels-dp(32),dp(450)),-2);
+        window.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        window.show();
+        window.getWindow().setLayout(Math.min(getResources().getDisplayMetrics().widthPixels - dp(32), dp(450)), -2);
+        animateIn(panel, 6, 160);
         return window;
     }
+
+    private LinearLayout dialogHeader(String title, Runnable close) {
+        LinearLayout bar = row();
+        bar.setPadding(0, 0, 0, dp(8));
+        TextView heading = text(title, 21, design.text, true);
+        heading.setLetterSpacing(-.025f);
+        bar.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+        if (close != null) bar.addView(iconButton(R.drawable.ic_close, "Закрыть", close),
+                new LinearLayout.LayoutParams(dp(44), dp(44)));
+        return bar;
+    }
+
     private void pickMember(View anchor){
         List<String> labels=new ArrayList<>();List<Runnable> actions=new ArrayList<>();
-        for(String id:members())if(!id.equals(uid)){labels.add(profileAvatar(id)+"  "+profileName(id));actions.add(()->{
+        for(String id:members())if(!id.equals(uid)){labels.add(profileName(id));actions.add(()->{
             personFilter=id;alarmFilter=2;selectedAlarms.clear();render(true);});}
         showPopup(anchor,labels,actions);
     }
@@ -719,8 +758,7 @@ public final class MainActivity extends Activity {
         var scroller=new android.widget.HorizontalScrollView(this);
         scroller.setHorizontalScrollBarEnabled(false);scroller.setClipToPadding(false);
         LinearLayout bar=row();bar.setPadding(0,dp(6),0,dp(8));scroller.addView(bar);
-        LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,dp(68));
-        space.topMargin=dp(4);space.bottomMargin=dp(12);
+        LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,dp(64));
         content.addView(scroller,space);
         bar.addView(folderChip("Все",!archive&&"*".equals(folderFilter),()->openFolder("*",false)));
         bar.addView(folderChip("Без папки",!archive&&folderFilter.isEmpty(),()->openFolder("",false)));
@@ -728,11 +766,11 @@ public final class MainActivity extends Activity {
             TextView chip=folderChip(folderName(id),!archive&&id.equals(folderFilter),()->openFolder(id,false));
             chip.setOnLongClickListener(v->{
                 showPopup(chip,java.util.Arrays.asList("Переименовать","Удалить"),java.util.Arrays.asList(
-                    ()->editFolder(id),()->{
+                    ()->editFolder(id),()->confirm("Удалить папку «"+folderName(id)+"»?", ()->{
                         if(folderFilter.equals(id))folderFilter="";
                         roomRef().collection("folders").document(id).delete()
                             .addOnFailureListener(e->tell("Не удалось удалить папку"));
-                    }));return true;
+                    })));return true;
             });
             chip.setOnDragListener((v,event)->{
                 if(!(event.getLocalState() instanceof DocumentSnapshot note))return false;
@@ -742,13 +780,15 @@ public final class MainActivity extends Activity {
             bar.addView(chip);
         }
         bar.addView(folderChip("Архив",archive,()->openFolder("",true)));
+        bar.addView(iconButton(R.drawable.ic_add, "Новая папка заметок", () -> editFolder("")),
+                new LinearLayout.LayoutParams(dp(44), dp(44)));
         bar.post(()->{for(int i=0;i<bar.getChildCount();i++){View chip=bar.getChildAt(i);
             if(chip.isSelected())scroller.scrollTo(Math.max(0,chip.getLeft()-dp(10)),0);}});
     }
 
     private TextView folderChip(String label,boolean active,Runnable onClick){
         TextView chip=smallButton(label,active,onClick);chip.setSelected(active);
-        chip.setSingleLine(true);chip.setMaxWidth(dp(170));chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        chip.setMaxLines(1);chip.setMaxWidth(dp(170));chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
         chip.setBackground(ripple(active?design.accent:design.background,26));return chip;
     }
 
@@ -835,11 +875,10 @@ public final class MainActivity extends Activity {
         getWindow().setNavigationBarColor(design.surface);
         getWindow().getDecorView().setSystemUiVisibility(design.dark ? 0
                 : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
-        while (stage.getChildCount() > 1) stage.removeViewAt(1);
         header.removeAllViews();
         content.removeAllViews();
         navigation.removeAllViews();
-        content.setPadding(dp(17), dp(11), dp(17), dp(20));
+        content.setPadding(dp(18), dp(18), dp(18), dp(24));
         renderHeader();
         if (issue != null) addText(content, issue, 14, design.muted, false);
         if(screen.equals("settings")&&uid==null){renderSettings();}
@@ -915,18 +954,38 @@ public final class MainActivity extends Activity {
         row.setPadding(dp(17), dp(9), dp(17), dp(10));
         TextView brand = text("Рядом", 23, design.text, true);
         brand.setTypeface(design.title);
-        LinearLayout identity = column();
-        identity.addView(brand);
+        brand.setMaxLines(1);
+        brand.setAutoSizeTextTypeUniformWithConfiguration(14, 23, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
 
         ImageView logo=new ImageView(this);logo.setImageResource(R.drawable.ic_brand);logo.setImageTintList(ColorStateList.valueOf(design.text));
         row.addView(logo,new LinearLayout.LayoutParams(dp(39),dp(23)));
-        row.addView(identity, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView avatar = smallButton(profileAvatar(uid), false, this::profileEditor);
-        avatar.setTextSize(21); avatar.setContentDescription("Мой профиль");
-        avatar.setBackground(ripple(design.soft, 28));
-        var image=photoBitmap(preferences.getString("profilePhoto",profilePhoto(uid)));
-        if(image==null)row.addView(avatar,new LinearLayout.LayoutParams(dp(48),dp(48)));
-        else row.addView(avatarView(image, "Мой профиль",this::profileEditor),new LinearLayout.LayoutParams(dp(48),dp(48)));
+        row.addView(brand, new LinearLayout.LayoutParams(0, dp(44), 1));
+        brand.setGravity(Gravity.CENTER_VERTICAL);
+        if (uid != null && members().size() > 1 && !selectionActive()) {
+            TextView wake = smallButton("Разбудить", false, this::showWakePicker);
+            wake.setBackground(ripple(design.surface, 24));
+            var bell = getDrawable(R.drawable.ic_wake);
+            bell.setTint(design.accent);
+            bell.setBounds(0, 0, dp(19), dp(19));
+            wake.setCompoundDrawables(bell, null, null, null);
+            wake.setCompoundDrawablePadding(dp(6));
+            LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(-2, -2);
+            size.setMarginEnd(dp(8));
+            row.addView(wake, size);
+        }
+        if (uid != null) {
+            var image = photoBitmap(preferences.getString("profilePhoto", profilePhoto(uid)));
+            View profile;
+            if (image == null) {
+                TextView avatar = smallButton(profileAvatar(uid), false, this::profileEditor);
+                avatar.setPadding(0, 0, 0, 0);
+                avatar.setTextSize(17);
+                avatar.setContentDescription("Мой профиль");
+                avatar.setBackground(ripple(design.soft, 24));
+                profile = avatar;
+            } else profile = avatarView(image, "Мой профиль", this::profileEditor);
+            row.addView(profile, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        }
         header.addView(row);
         View divider=new View(this);divider.setBackgroundColor(design.line);
         LinearLayout.LayoutParams line=new LinearLayout.LayoutParams(-1,dp(1));line.setMargins(dp(17),0,dp(17),0);header.addView(divider,line);
@@ -934,7 +993,7 @@ public final class MainActivity extends Activity {
 
     private void renderNavigation() {
         navigation.setBackgroundColor(design.background);
-        navigation.setPadding(dp(7), dp(4), dp(7), dp(5));
+        navigation.setPadding(dp(6), dp(6), dp(6), dp(6));
         if (selectionActive()) {
             renderSelectionBar();
             return;
@@ -945,7 +1004,7 @@ public final class MainActivity extends Activity {
             LinearLayout tile = column();
             tile.setGravity(Gravity.CENTER);
             tile.setMinimumHeight(dp(52));
-            tile.setBackground(ripple(selected ? design.soft : design.surface, design.radius / 2));
+            tile.setBackground(ripple(selected ? design.soft : design.background, 16));
             tile.setContentDescription(LABELS[i]);
             tile.setSelected(selected);
             tile.setFocusable(true);
@@ -959,7 +1018,9 @@ public final class MainActivity extends Activity {
             icon.setImageResource(ICONS[i]);
             icon.setImageTintList(ColorStateList.valueOf(color));
             tile.addView(icon, new LinearLayout.LayoutParams(dp(24), dp(24)));
-            TextView caption = text(LABELS[i], 10, color, true);
+            TextView caption = text(LABELS[i], 11, color, true);
+            caption.setAutoSizeTextTypeUniformWithConfiguration(9, 11, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+            caption.setMaxLines(1);
             caption.setGravity(Gravity.CENTER);
             tile.addView(caption);
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -1, 1);
@@ -977,12 +1038,12 @@ public final class MainActivity extends Activity {
         navigation.setGravity(Gravity.CENTER);
         if (screen.equals("alarms")) {
             ImageView delete = iconButton(R.drawable.ic_delete, "Удалить выбранные будильники", this::deleteSelectedAlarms);
-            delete.setImageTintList(ColorStateList.valueOf(design.text));
+            delete.setImageTintList(ColorStateList.valueOf(design.danger));
             navigation.addView(delete, new LinearLayout.LayoutParams(dp(56), dp(54)));
         } else {
             actionInBar("Действия", this::noteSelectionActions);
             ImageView delete = iconButton(R.drawable.ic_delete, "Удалить выбранные заметки", this::deleteSelectedNotes);
-            delete.setImageTintList(ColorStateList.valueOf(design.text));
+            delete.setImageTintList(ColorStateList.valueOf(design.danger));
             navigation.addView(delete, new LinearLayout.LayoutParams(dp(54), dp(50)));
         }
     }
@@ -1040,7 +1101,11 @@ public final class MainActivity extends Activity {
     }
 
     private void deleteSelectedAlarms() {
-            List<String> ids = new ArrayList<>(selectedAlarms);
+        if (selectedAlarms.isEmpty()) return;
+        List<String> ids = new ArrayList<>(selectedAlarms);
+        String group = roomId;
+        confirm("Удалить выбранные будильники?", () -> {
+            if (!group.equals(roomId)) return;
             selectedAlarms.clear();
             render(false);
             com.google.firebase.firestore.WriteBatch batch = database.batch();
@@ -1056,10 +1121,15 @@ public final class MainActivity extends Activity {
                 }
             }
             if (count > 0) batch.commit().addOnFailureListener(error -> tell("Не удалось удалить будильники."));
+        });
     }
 
     private void deleteSelectedNotes() {
-            List<String> ids = new ArrayList<>(selectedNotes);
+        if (selectedNotes.isEmpty()) return;
+        List<String> ids = new ArrayList<>(selectedNotes);
+        String group = roomId;
+        confirm("Удалить выбранные заметки?", () -> {
+            if (!group.equals(roomId)) return;
             selectedNotes.clear();
             render(false);
             com.google.firebase.firestore.WriteBatch batch = database.batch();
@@ -1072,6 +1142,7 @@ public final class MainActivity extends Activity {
                 }
             }
             if (count > 0) batch.commit().addOnFailureListener(error -> tell("Не удалось удалить заметки."));
+        });
     }
 
     private void updateSelectedNotes(String field, Object value) {
@@ -1111,13 +1182,12 @@ public final class MainActivity extends Activity {
                 requestRender();
             });
         }
-        addWakeButton(content, "");
         nextAlarmPanel = column();
         content.addView(nextAlarmPanel);
-        section("Будильники","+",()->editAlarm(null));
+        section("Будильники", "Добавить будильник", () -> editAlarm(null));
         addAlarmList();
         refreshAlarmViews();
-        section("Общие заметки", "+", () -> editNote(null, false, null));
+        section("Общие заметки", "Добавить заметку", () -> editNote(null, false, null));
         LocalDate today = displayedToday;
         long from = today.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
         long to = today.plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
@@ -1138,20 +1208,22 @@ public final class MainActivity extends Activity {
     }
 
     private void renderAlarms() {
-        if (selectedAlarms.isEmpty()) heading("Будильники");
+        if (selectedAlarms.isEmpty()) addHeading("Будильники", "Добавить будильник", () -> editAlarm(null));
         else selectionHeader(selectedAlarms.size(), () -> {
             selectedAlarms.clear();
             for (Schedule alarm : visibleAlarms()) selectedAlarms.add(alarm.id());
             render(false);
         }, () -> { selectedAlarms.clear(); render(false); });
         LinearLayout tabs = row();
+        tabs.setPadding(dp(4), dp(4), dp(4), dp(4));
+        tabs.setBackground(shape(design.surface, 17, 0));
         String[] names = {"Общие", "Мои", members().size()==2 ? profileName(partner()) : personFilter.isEmpty() ? "Участники ▾" : profileName(personFilter) + " ▾"};
         for (int i = 0; i < names.length; i++) {
             int index = i;
-            TextView tab = text(names[i], 13, i == alarmFilter ? design.surface : design.accent, true);
-            tab.setSingleLine(); tab.setEllipsize(android.text.TextUtils.TruncateAt.END); tab.setGravity(Gravity.CENTER);
+            TextView tab = text(names[i], 13, i == alarmFilter ? design.surface : design.muted, true);
+            tab.setMaxLines(1); tab.setEllipsize(android.text.TextUtils.TruncateAt.END); tab.setGravity(Gravity.CENTER);
             tab.setMinHeight(dp(44));
-            tab.setBackground(ripple(i == alarmFilter ? design.accent : design.soft, 14));
+            tab.setBackground(ripple(i == alarmFilter ? design.accent : design.surface, 14));
             pressMotion(tab);
             tab.setOnClickListener(view -> {
                 if (index == 2 && members().size() > 2) { pickMember(tab); return; }
@@ -1160,13 +1232,13 @@ public final class MainActivity extends Activity {
                 animateIn(alarmList, 5, 145);
             });
             LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(0, dp(46), 1);
-            size.setMargins(dp(5), dp(8), dp(5), dp(9));
+            size.setMargins(dp(1), 0, dp(1), 0);
             tabs.addView(tab, size);
         }
         content.addView(tabs);
         if (selectedAlarms.isEmpty()) {
-            addWakeButton(content, alarmFilter == 2 ? personFilter : "");
             presetPanel = column();
+            presetPanel.setPadding(0, dp(14), 0, dp(8));
             content.addView(presetPanel);
         }
         if (!preferences.getBoolean("allowAlarms", false) || !AlarmReceiver.canSchedule(this)) {
@@ -1176,42 +1248,63 @@ public final class MainActivity extends Activity {
         TextView filter=smallButton(filters[alarmVisibility]+" ▾",false,()->{});
         filter.setOnClickListener(view->showPopup(filter,java.util.Arrays.asList(filters),java.util.Arrays.asList(
             ()->setAlarmVisibility(0),()->setAlarmVisibility(1),()->setAlarmVisibility(2))));
+        filter.setBackground(ripple(design.background, 12));
+        filter.setPadding(0, 0, dp(12), 0);
         content.addView(filter);
         addAlarmList();
         refreshAlarmViews();
-        if (selectedAlarms.isEmpty()) {
-            floatingAdd("Добавить будильник",()->editAlarm(null));
-        }
     }
 
-    private void addWakeButton(LinearLayout parent, String preferred) {
-        List<String> others = new ArrayList<>(members());
-        others.remove(uid);
-        if (others.isEmpty()) return;
-        String direct = others.contains(preferred) ? preferred : others.size() == 1 ? others.get(0) : "";
-        TextView wake = smallButton(direct.isEmpty() ? "Разбудить участника" : "Разбудить · " + profileName(direct),
-                false, () -> {});
-        wake.setOnClickListener(anchor -> {
-            if (!direct.isEmpty()) {
-                sendWake(direct);
-            } else {
-                List<String> labels = new ArrayList<>();
-                List<Runnable> actions = new ArrayList<>();
-                for (String id : others) {
-                    labels.add("Разбудить · " + profileName(id));
-                    actions.add(() -> sendWake(id));
+    private void showWakePicker() {
+        LinearLayout list = column();
+        String group = roomId;
+        android.app.Dialog picker = customPrompt("Кого разбудить?", list, null, null);
+        for (String id : members()) {
+            if (id.equals(uid)) continue;
+            LinearLayout item = row();
+            item.setPadding(0, dp(8), 0, dp(8));
+            addMemberAvatar(item, id);
+            LinearLayout details = column();
+            details.setPadding(0, 0, dp(6), 0);
+            addText(details, profileName(id), 15, design.text, true);
+            DocumentSnapshot profile = profiles.get(id);
+            if (profile != null) {
+                String zone = Schedule.text(profile, "zone");
+                long now = System.currentTimeMillis();
+                String offset = Schedule.utcOffset(now, zone);
+                if (!"—".equals(offset)) {
+                    String local = Instant.ofEpochMilli(now).atZone(ZoneId.of(zone)).format(DateTimeFormatter.ofPattern("HH:mm", RU));
+                    addText(details, local + " · " + offset, 12, design.muted, false);
                 }
-                showPopup(anchor, labels, actions);
             }
-        });
-        parent.addView(wake);
+            item.addView(details, new LinearLayout.LayoutParams(0, -2, 1));
+            TextView trigger = smallButton("Разбудить", true, () -> {
+                picker.dismiss();
+                if (group.equals(roomId) && members().contains(id)) sendWake(id);
+                else tell("Участник больше недоступен.");
+            });
+            trigger.setContentDescription("Разбудить · " + profileName(id));
+            trigger.setBackground(ripple(design.accent, 24));
+            trigger.setEnabled(!sendingWake.contains(id));
+            var config = getResources().getConfiguration();
+            if (config.screenWidthDp < 360 || config.fontScale > 1.2f) {
+                list.addView(item);
+                LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(-1, -2);
+                size.bottomMargin = dp(10);
+                list.addView(trigger, size);
+            } else {
+                item.addView(trigger, new LinearLayout.LayoutParams(-2, -2));
+                list.addView(item);
+            }
+        }
     }
 
     private void sendWake(String recipient) {
         if (uid.equals(recipient) || !members().contains(recipient) || !sendingWake.add(recipient)) return;
+        String name = profileName(recipient);
         WakeRequest.send(roomRef(), uid, recipient).addOnCompleteListener(result -> {
             sendingWake.remove(recipient);
-            tell(result.isSuccessful() ? "Сигнал отправлен." : "Не удалось отправить сигнал. Проверьте сеть или повторите через 15 секунд.");
+            tell(result.isSuccessful() ? "Сигнал отправлен · " + name : "Не удалось отправить сигнал. Проверьте сеть или повторите через 15 секунд.");
         });
     }
 
@@ -1239,22 +1332,25 @@ public final class MainActivity extends Activity {
             LinearLayout panel = card(presetPanel);
             LinearLayout row = row();
             panel.addView(row);
+            ImageView folder = new ImageView(this);
+            folder.setImageResource(R.drawable.ic_folder);
+            folder.setImageTintList(ColorStateList.valueOf(design.accent));
+            LinearLayout.LayoutParams iconSize = new LinearLayout.LayoutParams(dp(24), dp(24));
+            iconSize.setMarginEnd(dp(12));
+            row.addView(folder, iconSize);
             LinearLayout summary = column();
             row.addView(summary, new LinearLayout.LayoutParams(0, -2, 1));
             String detail = active + " из " + linked.size() + " включено";
             addText(summary, preset.name(), 16, design.text, true);
             addText(summary, detail, 13, design.muted, false);
-            summary.setOnClickListener(view -> editPreset(preset, target));
-            summary.setFocusable(true);
-            summary.setContentDescription("Изменить папку «" + preset.name() + "»");
-            Switch control = new Switch(this);
+            row.setOnClickListener(view -> editPreset(preset, target));
+            row.setFocusable(true);
+            row.setContentDescription("Изменить папку «" + preset.name() + "»");
+            Switch control = styledSwitch();
             control.setContentDescription("Папка «" + preset.name() + "»");
             control.setChecked(!linked.isEmpty() && active == linked.size());
             control.setEnabled(!linked.isEmpty() && !applyingPresets.contains(preset.id()));
             control.setMinHeight(dp(44));
-            control.setThumbTintList(ColorStateList.valueOf(design.surface));
-            control.setTrackTintList(new ColorStateList(new int[][]{new int[]{android.R.attr.state_checked}, new int[0]},
-                    new int[]{design.accent, design.muted}));
             control.setOnCheckedChangeListener((view, enabled) -> {
                 if (!applyingPresets.add(preset.id())) return;
                 control.setEnabled(false);
@@ -1294,9 +1390,7 @@ public final class MainActivity extends Activity {
             controls.put(alarm.id(), check);
         }
         if (controls.isEmpty()) addText(choices, "В этом разделе пока нет будильников.", 13, design.muted, false);
-        ScrollView list = new ScrollView(this);
-        list.addView(choices);
-        body.addView(list, new LinearLayout.LayoutParams(-1, dp(Math.min(240, Math.max(50, controls.size() * 48)))));
+        body.addView(choices);
         var collection = roomRef().collection("alarmPresets");
         var editor = customPrompt(preset == null ? "Новая папка будильников" : "Папка будильников", body, "Сохранить", window -> {
             String title = name.getText().toString().trim();
@@ -1354,8 +1448,8 @@ public final class MainActivity extends Activity {
         List<Schedule> all = allAlarms();
         if (presetPanel != null) renderPresets(all, now);
         if (nextAlarmPanel != null) {
-            refreshUpcomingAlarm(all, now);
             all.removeIf(alarm -> !"both".equals(alarm.target()) && !mine(alarm));
+            refreshUpcomingAlarm(all, now);
         } else {
             visibleAlarms(all);
         }
@@ -1407,7 +1501,7 @@ public final class MainActivity extends Activity {
             allowNextAlarm = null;
             if (upcoming == null) {
                 LinearLayout panel = card(nextAlarmPanel);
-                addText(panel, "Общий будильник", 18, design.text, true);
+                addText(panel, "Ближайший будильник", 18, design.text, true);
                 addText(panel, "На ближайшее время ничего не запланировано", 14, design.muted, false);
                 button(panel, "Поставить будильник", true, () -> editAlarm(null));
             } else {
@@ -1469,9 +1563,10 @@ public final class MainActivity extends Activity {
         AlarmCard(LinearLayout parent, Schedule initial, boolean hero) {
             boolean selected = !hero && selectedAlarms.contains(initial.id());
             LinearLayout card = row();
-            card.setPadding(dp(20), dp(18), dp(14), dp(18));
+            int padding = dp(hero ? 20 : 16);
+            card.setPadding(padding, padding, padding, padding);
             card.setBackground(shape(selected ? design.soft : hero ? design.hero : design.surface,
-                    design.radius, selected ? design.accent : design.line));
+                    design.radius, selected ? design.accent : hero ? 0 : design.line));
             LinearLayout.LayoutParams placement = new LinearLayout.LayoutParams(-1, -2);
             placement.topMargin = dp(12);
             parent.addView(card, placement);
@@ -1486,27 +1581,29 @@ public final class MainActivity extends Activity {
             LinearLayout info = column();
             card.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
             activeColor = hero ? design.heroText : design.text;
-            if (hero) {
-                LinearLayout heading = row();
-                info.addView(heading, new LinearLayout.LayoutParams(-1, -2));
-                heading.addView(text("БЛИЖАЙШИЙ БУДИЛЬНИК", 11, design.muted, false),
-                        new LinearLayout.LayoutParams(0, -2, 1));
-                dial = new CalendarDial(initial.at());
-                heading.addView(dial, new LinearLayout.LayoutParams(dp(50), dp(50)));
-            } else {
-                dial = null;
-            }
+            if (hero) addText(info, "Ближайший будильник", 14, design.heroText, true);
+            dial = hero ? new CalendarDial(initial.at()) : null;
             timeRow = row();
             info.addView(timeRow, new LinearLayout.LayoutParams(-1, -2));
             time = text("", hero ? 64 : 32, activeColor, false);
             time.setTypeface(design.clock);
+            time.setLetterSpacing(-.04f);
             time.setIncludeFontPadding(false);
             time.setMaxLines(1);
             time.setAutoSizeTextTypeUniformWithConfiguration(20, hero ? 64 : 32, 1,
                     android.util.TypedValue.COMPLEX_UNIT_SP);
             timeRow.addView(time, new LinearLayout.LayoutParams(0, -2, hero ? 2 : 1.5f));
-            subtitle = addText(info, "", 13, design.muted, false);
-            recipient = hero ? addText(info, "", 12, design.muted, false) : null;
+            if (hero) timeRow.addView(dial, new LinearLayout.LayoutParams(dp(78), dp(78)));
+            subtitle = addText(info, "", hero ? 14 : 13, hero ? design.heroText : design.muted, false);
+            if (hero) {
+                View line = new View(MainActivity.this);
+                line.setBackgroundColor(design.heroText);
+                line.setAlpha(.18f);
+                LinearLayout.LayoutParams lineSize = new LinearLayout.LayoutParams(-1, dp(1));
+                lineSize.setMargins(0, dp(14), 0, dp(10));
+                info.addView(line, lineSize);
+                recipient = addText(info, "", 12, design.heroText, true);
+            } else recipient = null;
 
             if (!hero && !selectedAlarms.isEmpty()) {
                 TextView mark = text(selected ? "✓" : "", 23, design.accent, true);
@@ -1526,14 +1623,14 @@ public final class MainActivity extends Activity {
                     }
                 });
                 thumb = new View(MainActivity.this);
-                thumb.setBackground(shape(design.dark && design.style == 5 ? 0xff111111 : 0xffffffff, 20, 0));
-                FrameLayout.LayoutParams thumbSize = new FrameLayout.LayoutParams(dp(30), dp(30),
+                thumb.setBackground(shape(design.dark ? 0xff151518 : 0xffffffff, 20, 0));
+                FrameLayout.LayoutParams thumbSize = new FrameLayout.LayoutParams(dp(26), dp(26),
                         Gravity.LEFT | Gravity.CENTER_VERTICAL);
-                thumbSize.leftMargin = dp(5);
+                thumbSize.leftMargin = dp(3);
                 track.addView(thumb, thumbSize);
                 track.setOnClickListener(v -> toggleAlarm(alarm, changed ->
                         bind(changed, System.currentTimeMillis(), true)));
-                LinearLayout.LayoutParams trackSize = new LinearLayout.LayoutParams(dp(68), dp(40));
+                LinearLayout.LayoutParams trackSize = new LinearLayout.LayoutParams(dp(54), dp(44));
                 trackSize.leftMargin = dp(12);
                 card.addView(track, trackSize);
             } else {
@@ -1562,12 +1659,18 @@ public final class MainActivity extends Activity {
             if (shown != displayedTime || previous == null || !resolved(previous).equals(resolved(updated))) {
                 displayedTime = shown;
                 time.setText(Design.formatTime(shown));
-                if (dial != null) dial.showTime(shown);
-                if (timeRow.getChildCount() > 1) timeRow.removeViewAt(1);
-                addAlarmZones(timeRow, updated, shown);
-                if (recipient != null) {
-                    recipient.setText("both".equals(updated.target()) ? "Всем" :
-                            mine(updated) ? "Мне" : profileName(resolved(updated)));
+                if (dial != null) {
+                    dial.showTime(shown);
+                    List<String> people = "both".equals(updated.target()) ? members() : Collections.singletonList(resolved(updated));
+                    List<String> labels = new ArrayList<>();
+                    for (String id : people) {
+                        String name = uid.equals(id) ? "Вы" : profileName(id);
+                        labels.add(name + "  " + alarmOffset(id, shown));
+                    }
+                    recipient.setText(String.join("     ", labels));
+                } else {
+                    if (timeRow.getChildCount() > 1) timeRow.removeViewAt(1);
+                    addAlarmZones(timeRow, updated, shown);
                 }
             }
             String description = next > 0 ? remaining(next) : updated.days() == 0 ? "Однократно" : dayNames(updated.days());
@@ -1579,8 +1682,9 @@ public final class MainActivity extends Activity {
                 track.setContentDescription((updated.enabled() ? "Выключить" : "Включить") + " будильник " + updated.title());
             }
             if (stateChanged) {
-                track.setBackground(shape(updated.enabled() ? design.accent : design.dark ? 0xff555555 : 0xffcccccc, 25, 0));
-                float destination = updated.enabled() ? dp(28) : 0;
+                int color = updated.enabled() ? design.accent : design.dark ? 0xff57575f : 0xffcccccc;
+                track.setBackground(new android.graphics.drawable.InsetDrawable(shape(color, 16, 0), 0, dp(6), 0, dp(6)));
+                float destination = updated.enabled() ? dp(22) : 0;
                 thumb.animate().cancel();
                 if (animate && ValueAnimator.areAnimatorsEnabled()) {
                     thumb.animate().translationX(destination).setDuration(145)
@@ -1590,6 +1694,13 @@ public final class MainActivity extends Activity {
                 }
             }
         }
+    }
+
+    private String alarmOffset(String person, long time) {
+        DocumentSnapshot profile = profiles.get(person);
+        String zone = uid.equals(person) ? ZoneId.systemDefault().getId()
+                : profile == null ? "" : Schedule.text(profile, "zone");
+        return Schedule.utcOffset(time, zone);
     }
 
     private void addAlarmZones(LinearLayout row, Schedule alarm, long time) {
@@ -1605,10 +1716,7 @@ public final class MainActivity extends Activity {
             name.setMaxLines(2);
             name.setEllipsize(android.text.TextUtils.TruncateAt.END);
             entry.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
-            DocumentSnapshot profile = profiles.get(person);
-            String zone = uid.equals(person) ? ZoneId.systemDefault().getId()
-                    : profile == null ? "" : Schedule.text(profile, "zone");
-            TextView offset = text(Schedule.utcOffset(time, zone), 11, design.muted, true);
+            TextView offset = text(alarmOffset(person, time), 11, design.muted, true);
             offset.setMaxLines(1);
             offset.setPadding(dp(3), dp(2), 0, dp(2));
             entry.addView(offset, new LinearLayout.LayoutParams(-2, -2));
@@ -1645,14 +1753,7 @@ public final class MainActivity extends Activity {
         LinearLayout page = column();
         page.setPadding(dp(20), dp(10), dp(20), dp(20));
         page.setBackgroundColor(design.background);
-        LinearLayout top = row();
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(iconButton(R.drawable.ic_close,"Закрыть",editor::dismiss),new LinearLayout.LayoutParams(dp(44),dp(44)));
-        TextView caption = text(original == null ? "Новый будильник" : "Будильник", 21, design.text, true);
-        caption.setGravity(Gravity.CENTER);
-        top.addView(caption, new LinearLayout.LayoutParams(0, -2, 1));
-        top.addView(text("", 20, design.text, false), new LinearLayout.LayoutParams(dp(48), dp(48)));
-        page.addView(top);
+        page.addView(dialogHeader(original == null ? "Новый будильник" : "Будильник", editor::dismiss));
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(false);
         LinearLayout form = column();
@@ -1667,12 +1768,10 @@ public final class MainActivity extends Activity {
         wheels.addView(colon);
         wheels.addView(minutes, new LinearLayout.LayoutParams(0, dp(220), 1));
         form.addView(wheels);
-        TextView countdown = addText(form, "", 13, design.muted, false);
-        countdown.setGravity(Gravity.CENTER);
         EditText title = input("Надпись будильника", 80, 1);
         title.setText(original == null ? preferences.getString("lastAlarmTitle","Подъём") : original.title());
         LinearLayout.LayoutParams titleSpace = new LinearLayout.LayoutParams(-1, dp(58));
-        titleSpace.topMargin = dp(24);
+        titleSpace.topMargin = dp(12);
         form.addView(title, titleSpace);
         LinearLayout mode = row();
         TextView repeat = text("Повтор по дням", 14, design.text, true);
@@ -1744,7 +1843,7 @@ public final class MainActivity extends Activity {
             labels.add("Всем"); actions.add(() -> { target[0] = "both"; targetLabel.run(); });
             labels.add("Мне"); actions.add(() -> { target[0] = uid; targetLabel.run(); });
             for(String id : members()) if(!id.equals(uid)){
-                labels.add(profileAvatar(id)+"  "+profileName(id)); actions.add(()->{target[0]=id; targetLabel.run();});
+                labels.add(profileName(id)); actions.add(()->{target[0]=id; targetLabel.run();});
             }
             if(partner().isEmpty()){labels.add("Будущему участнику"); actions.add(()->{target[0]="other";targetLabel.run();});}
             showPopup(recipient, labels, actions);
@@ -1788,6 +1887,7 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams saveSize = new LinearLayout.LayoutParams(-1, dp(56));
         saveSize.topMargin = dp(12);
         page.addView(save, saveSize);
+        design.applyInsets(editor.getWindow(), page);
         editor.setContentView(page);
         editor.show();
         animateIn(page, 10, 180);
@@ -1798,12 +1898,6 @@ public final class MainActivity extends Activity {
     }
 
     private void chooseAlarmDate(LocalDate initial, java.util.function.Consumer<LocalDate> accept) {
-        android.app.Dialog picker = new android.app.Dialog(this, android.R.style.Theme_Material_Light_NoActionBar);
-        LinearLayout page = column();
-        page.setPadding(dp(20), dp(18), dp(20), dp(24));
-        page.setBackgroundColor(design.background);
-        TextView heading = addText(page, "Выбрать дату", 22, design.text, true);
-        heading.setGravity(Gravity.CENTER);
         LinearLayout wheels = row();
         wheels.setGravity(Gravity.CENTER);
         android.widget.NumberPicker day = wheel(31, initial.getDayOfMonth());
@@ -1815,16 +1909,11 @@ public final class MainActivity extends Activity {
         wheels.addView(day, new LinearLayout.LayoutParams(0, dp(220), 1));
         wheels.addView(month, new LinearLayout.LayoutParams(0, dp(220), 1));
         wheels.addView(year, new LinearLayout.LayoutParams(0, dp(220), 1));
-        page.addView(wheels);
-        button(page, "Готово", true, () -> {
+        customPrompt("Выбрать дату", wheels, "Готово", picker -> {
             int safeDay = Math.min(day.getValue(), java.time.YearMonth.of(year.getValue(), month.getValue()).lengthOfMonth());
             accept.accept(LocalDate.of(year.getValue(), month.getValue(), safeDay));
             picker.dismiss();
         });
-        picker.setContentView(page);
-        picker.show();
-        picker.getWindow().setLayout(-1, -2);
-        picker.getWindow().setNavigationBarColor(design.background);
     }
 
     private Schedule switchAlarm(Schedule alarm,boolean enabled){
@@ -1905,29 +1994,33 @@ public final class MainActivity extends Activity {
         }).addOnFailureListener(error -> tell("Не удалось сохранить будильник. Проверьте интернет."));
     }
 
-    private void floatingAdd(String label,Runnable callback){
-        ImageView add=iconButton(R.drawable.ic_add,label,callback);
-        add.setBackground(ripple(design.accent,32));add.setImageTintList(ColorStateList.valueOf(design.surface));
-        add.setElevation(dp(5));
-        FrameLayout.LayoutParams position=new FrameLayout.LayoutParams(dp(58),dp(58),Gravity.END|Gravity.BOTTOM);
-        position.setMargins(0,0,dp(18),dp(14));stage.addView(add,position);
-        content.setPadding(dp(17),dp(11),dp(17),dp(90));
+    private void addHeading(String title, String label, Runnable action) {
+        LinearLayout bar = row();
+        bar.setPadding(0, 0, 0, dp(14));
+        TextView heading = text(title, 34, design.text, false);
+        heading.setTypeface(design.title);
+        heading.setLetterSpacing(-.045f);
+        heading.setMaxLines(1);
+        heading.setAutoSizeTextTypeUniformWithConfiguration(20, 34, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+        bar.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+        ImageView add = iconButton(R.drawable.ic_add, label, action);
+        add.setBackground(ripple(design.accent, 24));
+        add.setImageTintList(ColorStateList.valueOf(design.surface));
+        bar.addView(add, new LinearLayout.LayoutParams(dp(46), dp(46)));
+        content.addView(bar);
     }
 
     private void renderNotes() {
-        if (selectedNotes.isEmpty()) heading("Заметки");
+        if (selectedNotes.isEmpty()) addHeading("Заметки", "Добавить заметку", () -> {
+            if (archive) openFolder("", false);
+            editNote(null, false, null);
+        });
         else selectionHeader(selectedNotes.size(), () -> {
             for (DocumentSnapshot note : notes) if (flag(note, "archived") == archive && inFolder(note) && matchesSearch(note)) selectedNotes.add(note.getId());
             render(false);
         }, () -> { selectedNotes.clear(); render(false); });
         if(selectedNotes.isEmpty()){
             folderBar();
-            floatingAdd("Добавить заметку",()->{
-                if(archive)openFolder("",false);
-                editNote(null,false,null);
-            });
-        }
-        if(selectedNotes.isEmpty()){
             EditText search=input("Найти заметку",100,1);noteSearch=search;search.setText(noteQuery);
             content.addView(search);
             LinearLayout results=column();content.addView(results);
@@ -2017,7 +2110,7 @@ public final class MainActivity extends Activity {
             ImageView photo=avatarView(image,profileName(author),null);
             LinearLayout.LayoutParams photoSize=new LinearLayout.LayoutParams(dp(24),dp(24));photoSize.rightMargin=dp(8);
             byline.addView(photo,photoSize);addText(byline,profileName(author),12,design.muted,false);panel.addView(byline);
-        }else details.add(author.isEmpty()?"Автор не указан":profileAvatar(author)+" "+profileName(author));
+        }else details.add(author.isEmpty()?"Автор не указан":profileName(author));
         if (!details.isEmpty()) addText(panel, String.join(" · ", details), 12, design.muted, false);
 
         List<NoteItems.Item> items = NoteItems.read(note);
@@ -2060,7 +2153,7 @@ public final class MainActivity extends Activity {
     private void editNote(DocumentSnapshot original, boolean copy, String[] template) {
         DocumentSnapshot existing = copy ? null : original;
         List<NoteItems.Item> oldItems = NoteItems.read(original);
-        LinearLayout box = fields();
+        LinearLayout box = column();
         EditText text = input("Текст заметки", 4000, 2);
         EditText tag = input("Метка", 40, 1);
         EditText checklist = input("По одному пункту на строку", 6500, 3);
@@ -2105,14 +2198,15 @@ public final class MainActivity extends Activity {
         box.addView(pickPhoto);box.addView(removePhoto);refreshPhoto.run();
 
         box.addView(tag);
-        addText(box, "Чек-лист", 15, design.text, true);
+        addText(box, "Чек-лист", 15, design.text, true).setPadding(0, dp(18), 0, 0);
         box.addView(checklist);
-        addText(box, "Срок и напоминание", 15, design.text, true);
+        addText(box, "Срок и напоминание", 15, design.text, true).setPadding(0, dp(18), 0, 0);
         long originalDue = existing == null ? 0 : Schedule.number(existing, "dueAt");
         long[] due = {originalDue};
         Button dueButton = editorButton(due[0] == 0 ? "Указать срок" : format(due[0], "d MMM · HH:mm"));
+        Button clear = editorButton("Убрать срок");
         dueButton.setOnClickListener(view -> pickDateTime(Math.max(due[0], System.currentTimeMillis() + 300_000L),
-                ZoneId.systemDefault(), value -> { due[0] = value; dueButton.setText(format(value, "d MMM · HH:mm")); }));
+                ZoneId.systemDefault(), value -> { due[0] = value; clear.setVisibility(View.VISIBLE); dueButton.setText(format(value, "d MMM · HH:mm")); }));
         box.addView(dueButton);
         String[] scopes = {"none", "self", "other", "both"};
         String[] reminders = {"Без напоминания", "Только мне", "Первому партнёру", "Всей группе"};
@@ -2135,26 +2229,20 @@ public final class MainActivity extends Activity {
             choiceAnchor = null;
         });
         box.addView(reminder);
-        Button clear = editorButton("Убрать срок");
         clear.setOnClickListener(view -> {
+            clear.setVisibility(View.GONE);
             due[0] = 0;
             scope[0] = 0;
             dueButton.setText("Указать срок");
             reminder.setText(reminders[0]);
         });
+        clear.setVisibility(due[0] == 0 ? View.GONE : View.VISIBLE);
         box.addView(clear);
         android.app.Dialog editor = new android.app.Dialog(this, android.R.style.Theme_Material_Light_NoActionBar);
         LinearLayout page = column();
         page.setBackgroundColor(design.background);
         page.setPadding(dp(18), dp(10), dp(18), dp(18));
-        LinearLayout top = row();
-        ImageView close = iconButton(R.drawable.ic_close, "Закрыть", editor::dismiss);
-        top.addView(close, new LinearLayout.LayoutParams(dp(44), dp(44)));
-        TextView header = text(existing == null ? "Новая заметка" : "Заметка", 21, design.text, true);
-        header.setGravity(Gravity.CENTER);
-        top.addView(header, new LinearLayout.LayoutParams(0, dp(48), 1));
-        top.addView(new View(this), new LinearLayout.LayoutParams(dp(44), dp(44)));
-        page.addView(top);
+        page.addView(dialogHeader(existing == null ? "Новая заметка" : "Заметка", editor::dismiss));
         ScrollView form = new ScrollView(this);
         form.addView(box);
         page.addView(form, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -2195,8 +2283,9 @@ public final class MainActivity extends Activity {
             if (alarmChanged && scope[0] != 0) requestNotifications();
         });
         LinearLayout.LayoutParams saveSize = new LinearLayout.LayoutParams(-1, dp(54));
-        saveSize.setMargins(dp(14), dp(10), dp(14), 0);
+        saveSize.topMargin = dp(12);
         page.addView(save, saveSize);
+        design.applyInsets(editor.getWindow(), page);
         editor.setContentView(page);
         editor.show();
         animateIn(page, 10, 180);
@@ -2398,13 +2487,14 @@ public final class MainActivity extends Activity {
         android.app.Dialog dialog=new android.app.Dialog(this,android.R.style.Theme_Material_NoActionBar);
         LinearLayout page=column();page.setBackgroundColor(0xff101010);
         LinearLayout toolbar=row();toolbar.setPadding(dp(10),dp(8),dp(10),dp(8));
-        toolbar.addView(iconButton(R.drawable.ic_close,"Закрыть фото",dialog::dismiss),new LinearLayout.LayoutParams(dp(44),dp(44)));
         toolbar.addView(new View(this),new LinearLayout.LayoutParams(0,1,1));
         toolbar.addView(smallButton("Сохранить в галерею",false,()->saveGalleryPhoto(android.util.Base64.decode(data,android.util.Base64.DEFAULT))));
+        toolbar.addView(iconButton(R.drawable.ic_close,"Закрыть фото",dialog::dismiss),new LinearLayout.LayoutParams(dp(44),dp(44)));
         page.addView(toolbar);
         NotePhoto.Viewer image=new NotePhoto.Viewer(this);image.setImageBitmap(bitmap);
         image.setContentDescription("Фото. Сведите или разведите пальцы для масштаба");
         page.addView(image,new LinearLayout.LayoutParams(-1,0,1));
+        design.applyInsets(dialog.getWindow(), page);
         dialog.setContentView(page);dialog.show();dialog.getWindow().setLayout(-1,-1);
     }
 
@@ -2502,11 +2592,8 @@ public final class MainActivity extends Activity {
     }
 
     private void showPopup(String title, List<String> labels, List<Runnable> actions) {
-        android.app.Dialog sheet = new android.app.Dialog(this, android.R.style.Theme_Material_Light_NoActionBar);
         LinearLayout panel = column();
-        panel.setPadding(dp(20), dp(16), dp(20), dp(24));
-        panel.setBackgroundColor(design.background);
-        addText(panel, title, 20, design.text, true);
+        android.app.Dialog sheet = customPrompt(title, panel, null, null);
         for (int i = 0; i < labels.size(); i++) {
             Runnable action = actions.get(i);
             TextView option = text(labels.get(i), 16, design.text, false);
@@ -2517,25 +2604,15 @@ public final class MainActivity extends Activity {
             option.setOnClickListener(view -> { sheet.dismiss(); action.run(); });
             panel.addView(option);
         }
-        sheet.setContentView(panel);
-        sheet.show();
-        animateIn(panel, 8, 160);
-        sheet.getWindow().setLayout(-1, -2);
-        sheet.getWindow().setNavigationBarColor(design.background);
     }
 
     private void confirm(String message, Runnable action) {
-        android.app.Dialog sheet = new android.app.Dialog(this, android.R.style.Theme_Material_Light_NoActionBar);
-        LinearLayout panel = column();
-        panel.setPadding(dp(22), dp(20), dp(22), dp(22));
-        panel.setBackgroundColor(design.background);
-        addText(panel, message, 18, design.text, true);
-        button(panel, "Отмена", false, sheet::dismiss);
-        button(panel, "Удалить", true, () -> { sheet.dismiss(); action.run(); });
-        sheet.setContentView(panel);
-        sheet.show();
-        sheet.getWindow().setLayout(-1, -2);
-        sheet.getWindow().setNavigationBarColor(design.background);
+        LinearLayout options = column();
+        android.app.Dialog prompt = customPrompt(message, options, "Удалить", sheet -> {
+            sheet.dismiss();
+            action.run();
+        });
+        button(options, "Отмена", false, prompt::dismiss);
     }
 
     private void pickDateTime(long time, ZoneId zone, LongConsumer save) {
@@ -2546,12 +2623,7 @@ public final class MainActivity extends Activity {
         LinearLayout page = column();
         page.setPadding(dp(22), dp(24), dp(22), dp(24));
         page.setBackgroundColor(design.background);
-        LinearLayout bar = row();
-        bar.addView(smallButton("Отмена", false, picker::dismiss));
-        TextView heading = text("Время будильника", 20, design.text, true);
-        heading.setGravity(Gravity.CENTER);
-        bar.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
-        page.addView(bar);
+        page.addView(dialogHeader("Время напоминания", picker::dismiss));
         LinearLayout wheels = row();
         wheels.setGravity(Gravity.CENTER);
         android.widget.NumberPicker hours = wheel(23, selected.getHour());
@@ -2583,7 +2655,11 @@ public final class MainActivity extends Activity {
             picker.dismiss();
         });
         update.run();
-        picker.setContentView(page);
+        ScrollView container = new ScrollView(this);
+        container.setBackgroundColor(design.background);
+        container.addView(page);
+        design.applyInsets(picker.getWindow(), container);
+        picker.setContentView(container);
         picker.show();
         picker.getWindow().setLayout(-1, -1);
         picker.getWindow().setStatusBarColor(design.background);
@@ -2619,8 +2695,8 @@ public final class MainActivity extends Activity {
     }
 
     private static String dayNames(int mask) {
-        if (mask == 127) return "каждый день";
-        if (mask == 31) return "будни";
+        if (mask == 127) return "Каждый день";
+        if (mask == 31) return "Будни";
         List<String> labels = new ArrayList<>();
         for (int i = 0; i < 7; i++) if ((mask & (1 << i)) != 0) labels.add(Schedule.DAYS[i]);
         return String.join(", ", labels);
@@ -2637,9 +2713,10 @@ public final class MainActivity extends Activity {
     }
 
     private void heading(String value) {
-        TextView title = addText(content, value, 42, design.text, false);
+        TextView title = addText(content, value, 34, design.text, false);
+        title.setPadding(0, dp(2), 0, dp(10));
         title.setTypeface(design.title);
-        title.setLetterSpacing(-.055f);
+        title.setLetterSpacing(-.045f);
     }
 
     private void section(String title, String action, Runnable callback) {
@@ -2649,8 +2726,7 @@ public final class MainActivity extends Activity {
         if (design.style == 3) label.setTypeface(design.title);
         row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
         if (callback != null) {
-            TextView add = smallButton(action, false, callback);
-            add.setContentDescription("Добавить заметку");
+            ImageView add = iconButton(R.drawable.ic_add, action, callback);
             add.setBackground(ripple(design.surface,30));
             row.addView(add,new LinearLayout.LayoutParams(dp(44),dp(44)));
         }
@@ -2668,24 +2744,49 @@ public final class MainActivity extends Activity {
 
     private void setting(LinearLayout target, String title, String value, Runnable action) {
         LinearLayout row = row();
-        row.setMinimumHeight(dp(46));
+        row.setMinimumHeight(dp(52));
         row.setBackground(ripple(design.surface, design.radius / 2));
         row.setOnClickListener(view -> { choiceAnchor = row; action.run(); choiceAnchor = null; });
         row.setFocusable(true);
         row.addView(text(title, 15, design.text, false), new LinearLayout.LayoutParams(0, -2, 1));
-        row.addView(text(value + "  ▾", 13, design.accent, true));
+        TextView choice = text(value + "  ▾", 13, design.accent, true);
+        choice.setGravity(Gravity.END);
+        choice.setMaxWidth(Math.min(dp(200), getResources().getDisplayMetrics().widthPixels / 2));
+        choice.setMaxLines(2);
+        choice.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        row.addView(choice);
         target.addView(row);
     }
 
-    private void toggle(LinearLayout target, String title, boolean enabled, java.util.function.Consumer<Boolean> action) {
+    private Switch styledSwitch() {
         Switch control = new Switch(this);
+        GradientDrawable thumb = shape(design.dark ? 0xff151518 : 0xffffffff, 16, 0);
+        thumb.setSize(dp(26), dp(26));
+        GradientDrawable track = shape(design.accent, 16, 0);
+        track.setSize(dp(54), dp(32));
+        var knob = new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[]{thumb});
+        knob.setLayerInset(0, 0, dp(3), 0, dp(3));
+        var rail = new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[]{track});
+        rail.setPadding(dp(3), 0, dp(3), 0);
+        control.setThumbDrawable(knob);
+        control.setThumbTintList(null);
+        control.setTrackDrawable(rail);
+        control.setTrackTintList(new ColorStateList(new int[][]{{android.R.attr.state_checked}, {}},
+                new int[]{design.accent, design.dark ? 0xff57575f : 0xffcccccc}));
+        control.setSwitchMinWidth(dp(54));
+        control.setSplitTrack(false);
+        control.setShowText(false);
+        return control;
+    }
+
+    private void toggle(LinearLayout target, String title, boolean enabled, java.util.function.Consumer<Boolean> action) {
+        Switch control = styledSwitch();
         control.setText(title);
         control.setTextColor(design.text);
-        control.setMinHeight(dp(46));
+        control.setMinHeight(dp(52));
+        control.setTypeface(design.body);
+        control.setTextSize(15);
         control.setSwitchPadding(dp(12));
-        control.setThumbTintList(ColorStateList.valueOf(design.surface));
-        control.setTrackTintList(new ColorStateList(new int[][]{new int[]{android.R.attr.state_checked}, new int[0]},
-                new int[]{design.accent, design.muted}));
         control.setChecked(enabled);
         control.setOnCheckedChangeListener((view, checked) -> action.accept(checked));
         target.addView(control);
@@ -2705,10 +2806,10 @@ public final class MainActivity extends Activity {
 
     private LinearLayout card(LinearLayout parent) {
         LinearLayout panel = column();
-        panel.setPadding(dp(13), dp(9), dp(13), dp(10));
+        panel.setPadding(dp(16), dp(14), dp(16), dp(14));
         panel.setBackground(shape(design.surface, design.radius, design.line));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-        params.topMargin = dp(8);
+        params.topMargin = dp(12);
         parent.addView(panel, params);
         return panel;
     }
@@ -2734,7 +2835,10 @@ public final class MainActivity extends Activity {
         button.setPadding(dp(10), 0, dp(10), 0);
         button.setMinimumHeight(dp(44));
         button.setGravity(Gravity.CENTER);
-        button.setBackground(ripple(primary ? design.accent : design.soft, Math.max(7, design.radius / 2)));
+        boolean destructive = value.startsWith("Удалить") || value.equals("Исключить") || value.startsWith("Выйти");
+        int fill = primary ? (destructive ? design.danger : design.accent) : design.soft;
+        if (destructive && !primary) button.setTextColor(design.danger);
+        button.setBackground(ripple(fill, Math.max(12, design.radius * 5 / 8)));
         pressMotion(button);
         button.setFocusable(true);
         button.setOnClickListener(view -> action.run());
@@ -2750,7 +2854,13 @@ public final class MainActivity extends Activity {
         button.setImageResource(icon);
         button.setImageTintList(ColorStateList.valueOf(design.accent));
         button.setPadding(dp(11), dp(11), dp(11), dp(11));
-        button.setBackground(ripple(design.soft, 14));
+        button.setBackground(ripple(design.soft, icon == R.drawable.ic_close || icon == R.drawable.ic_add ? 28 : 14));
+        button.setFocusable(true);
+        if (icon == R.drawable.ic_delete) button.setImageTintList(ColorStateList.valueOf(design.danger));
+        if (icon == R.drawable.ic_close) {
+            button.setImageTintList(ColorStateList.valueOf(design.text));
+            button.setPadding(dp(13), dp(13), dp(13), dp(13));
+        }
         button.setContentDescription(description);
         pressMotion(button);
         button.setOnClickListener(view -> action.run());
@@ -2814,16 +2924,6 @@ public final class MainActivity extends Activity {
         return new ContextThemeWrapper(this, design.dark
                 ? android.R.style.Theme_Material_Dialog_Alert : android.R.style.Theme_Material_Light_Dialog_Alert);
     }
-
-
-
-    private LinearLayout fields(View... views) {
-        LinearLayout box = column();
-        box.setPadding(dp(20), dp(5), dp(20), dp(8));
-        for (View view : views) box.addView(view);
-        return box;
-    }
-
     private EditText input(String hint, int max, int lines) {
         EditText input = new EditText(dialogContext());
         input.setHint(hint);
@@ -2831,7 +2931,10 @@ public final class MainActivity extends Activity {
         input.setHintTextColor(design.muted);
         input.setTextSize(16);
         input.setPadding(dp(16), dp(13), dp(16), dp(13));
-        input.setBackground(ripple(design.surface, 14));
+        input.setTypeface(design.body);
+        input.setBackground(shape(design.surface, 14, design.line));
+        input.setOnFocusChangeListener((view, focused) ->
+                view.setBackground(shape(design.surface, 14, focused ? design.accent : design.line)));
         input.setMinHeight(dp(lines == 1 ? 54 : 80));
         LinearLayout.LayoutParams inputSpace = new LinearLayout.LayoutParams(-1, -2);
         inputSpace.topMargin = dp(10);
@@ -2852,7 +2955,8 @@ public final class MainActivity extends Activity {
         button.setAllCaps(false);
         button.setTextColor(design.text);
         button.setTextSize(15);
-        button.setBackground(ripple(design.surface, 14));
+        button.setTypeface(design.bold());
+        button.setBackground(ripple(design.soft, 14));
         button.setMinHeight(dp(52));
         LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(-1, dp(52));
         size.topMargin = dp(10);
@@ -2863,7 +2967,8 @@ public final class MainActivity extends Activity {
     private CheckBox checkbox(String label, boolean enabled) {
         CheckBox button = new CheckBox(dialogContext());
         button.setText(label);
-        button.setTextSize(13);
+        button.setTextSize(14);
+        button.setTypeface(design.body);
         button.setChecked(enabled);
         button.setMinHeight(dp(44));
         button.setTextColor(design.text);
