@@ -580,6 +580,11 @@ input.alarm-editor-title { min-height: 58px; }
 .preset-edit strong, .preset-edit span { display: block; overflow-wrap: anywhere; }
 .preset-edit strong { font-size: 16px; }
 .preset-links { max-height: 35vh; overflow-y: auto; }
+@media (pointer: coarse) {
+  /* No double-tap zoom or rubber-banding; keep swipe scrolling and intentional pinch zoom. */
+  html, body { overflow-x: clip; overscroll-behavior: none; }
+  html, body, .folder-bar, dialog, .preset-links { touch-action: manipulation; }
+}
 @media (max-width: 375px) {
   .masthead { gap: 5px; padding-inline: 12px; }
   .wake-button { padding-inline: 10px; }

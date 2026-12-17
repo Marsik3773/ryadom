@@ -482,6 +482,10 @@ function render() {
     }
   }
   manageGroup.disabled = !room;
+  // Firestore can refresh the entire list twice: for the local write and the server timestamp.
+  // Read the current offset on every refresh, rather than scrolling back to an old tap position.
+  const noteScroll = user && room && (view === 'notes' || view === 'today')
+    && main.querySelector('.note-card') ? window.scrollY : 0;
   const focusedSearch = document.activeElement?.id === 'search';
   const selection = focusedSearch ? document.activeElement.selectionStart : 0;
   main.replaceChildren();
@@ -506,6 +510,7 @@ function render() {
     $('search').focus({ preventScroll: true });
     $('search').setSelectionRange(selection, selection);
   }
+  if (noteScroll > 0) window.scrollTo({ top: noteScroll, behavior: 'instant' });
 }
 
 function appearanceChoice(field, label, options, selected) {
@@ -675,8 +680,6 @@ function renderNotes() {
   const addFolder = iconButton('add', 'Папки', manageFolders, 'folder-add');
   bar.append(addFolder);
   main.append(bar);
-  const selected = bar.querySelector('[aria-pressed=true]');
-  if (selected) bar.scrollLeft = Math.max(0, selected.offsetLeft - bar.offsetLeft - 10);
 
   const searchField = node('input');
   searchField.id = 'search';
@@ -698,6 +701,8 @@ function renderNotes() {
   }
   searchField.addEventListener('input', () => { search = searchField.value; update(); });
   update();
+  const selected = bar.querySelector('[aria-pressed=true]');
+  if (selected) bar.scrollLeft = Math.max(0, selected.offsetLeft - bar.offsetLeft - 10);
 }
 function manageFolders() {
   showDialog('Папки', form => {
